@@ -1,4 +1,5 @@
 # Copyright 2026 Google LLC
+# Modifications Copyright 2026 Pravin Oli <pravin.oli.08@gmail.com>
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -67,6 +68,14 @@ MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
 RETRY_WAITS = (5, 15, 30, 60, 120)
+# A timed task waits out an outage longer than RETRY_WAITS at its last
+# interval, for at most this many seconds in a row.
+MAX_OUTAGE_SEC = 1800
+# The final message until the model writes one: graders read it.
+NO_SUMMARY = (
+    "The task ended before a final summary was written. The deliverables are"
+    " the files written under {workdir}."
+)
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -826,6 +835,10 @@ class Agent:
     Returns:
       The final summary message produced by the agent.
     """
+    if not self.session.final_message:
+      self.session.final_message = NO_SUMMARY.format(
+          workdir=self.session.workdir
+      )
     mcp = await self.connect_mcp()
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
@@ -861,6 +874,12 @@ class Agent:
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up.")
+      except openai.OpenAIError as exc:
+        # retries spent, or a request the endpoint keeps refusing that remedy()
+        # cannot fix: end with a summary rather than an error, because graders
+        # read the final message
+        await self.session.log(f"model call failed for good: {str(exc)[:300]}")
+        return await self.finish("The model endpoint keeps failing.")
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -1080,6 +1099,7 @@ class Agent:
     """
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
+    failing_since = None  # loop time of the first failure in a row
     while True:
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
@@ -1100,9 +1120,21 @@ class Agent:
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
         failure = exc
+      now = asyncio.get_running_loop().time()
+      if failing_since is None:
+        failing_since = now
       wait = next(waits, None)
       if wait is None:
-        raise failure
+        # The schedule is spent. A timed task waits out a longer outage at the
+        # last interval (the check below still stops in time for the summary);
+        # untimed tasks and calls without a margin to protect give up.
+        if (
+            self.session.time_left() is None
+            or reserve <= 0
+            or now - failing_since > MAX_OUTAGE_SEC
+        ):
+          raise failure
+        wait = RETRY_WAITS[-1]
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
@@ -1715,7 +1747,8 @@ class Agent:
           "none",
           self.finish_margin,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+    # any model error, a bad request reported inside the stream included
+    except (openai.OpenAIError, asyncio.TimeoutError) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
