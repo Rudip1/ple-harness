@@ -3,6 +3,8 @@
 An agent harness for Physical-Engineering's Last Exam (PLE), the Kaggle competition
 "Google - Agent Harness on Physical-Engineering's Last Exam".
 
+Author: Pravin Oli (pravin.oli.08@gmail.com), independent entry.
+
 - `serve.py`: entry point (WebSocket server on `$PORT`, the PLE serve protocol)
 - `harness.py`: the agent: model loop, task-container tools, MCP, context compaction, deadline handling
 - `taskbridge.py`: the PLE serve protocol (from the PLE kit)
@@ -10,4 +12,4 @@ An agent harness for Physical-Engineering's Last Exam (PLE), the Kaggle competit
 - `artifacts/`: dev-set outputs exported by `eval/run.py` (added before submission)
 
 Starts from the `custom-openai` sample of [google-research/ple](https://github.com/google-research/ple)
-(Apache-2.0, see `docs/BASE_custom-openai.md`). Licence: Apache-2.0.
+(Apache-2.0, see `docs/BASE_custom-openai.md`). Licence: Apache-2.0 (`LICENSE`); copyright and credits in `NOTICE`.

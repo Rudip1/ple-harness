@@ -1,4 +1,5 @@
-# Copyright 2026 Google LLC (PLE sample harness this entry starts from) and the entry's authors.
+# Copyright 2026 Pravin Oli <pravin.oli.08@gmail.com>
+# Based on the PLE custom-openai sample harness, Copyright 2026 Google LLC.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.

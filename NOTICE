@@ -1,0 +1,6 @@
+ple-harness
+Copyright 2026 Pravin Oli <pravin.oli.08@gmail.com>
+
+This entry starts from the custom-openai sample harness of google-research/ple
+(https://github.com/google-research/ple): harness.py and taskbridge.py,
+Copyright 2026 Google LLC, licensed under the Apache License, Version 2.0.
