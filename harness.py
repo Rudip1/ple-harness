@@ -319,11 +319,11 @@ FORMULATE_RULES = """
 solve, in one script that you rerun from the start after every change: the inputs (with units and source), the \
 options for each choice (every size, rating, product or layout the documents allow), each hard constraint as a \
 margin that is positive when it holds, and the objective exactly as the task defines it (every cost term, period and \
-rate it names). Then search all the options: enumerate them (itertools.product, vectorised with numpy beyond about \
-100,000 combinations) up to about a million, after dropping the options that already break a constraint on their \
-own; or use scipy.optimize where the container has it (check with python3 -c "import scipy"; with no internet, \
-nothing can be installed): milp for many discrete choices, minimize for continuous sizes, then try the buildable \
-values on both sides of each result and recheck every margin.
+rate it names). Then search all the options: enumerate them (itertools.product, vectorised with numpy where the \
+container has it beyond about 100,000 combinations) up to about a million, after dropping the options that already \
+break a constraint on their own; or use scipy.optimize where the container has it (check with python3 -c \
+"import scipy"; with no internet, nothing can be installed): milp for many discrete choices, minimize for continuous \
+sizes, then try the buildable values on both sides of each result and recheck every margin.
 - Validate before you accept the result: count the options searched; every margin of the chosen design is positive; \
 a finer grid or step gives the same choice; it beats your first compliant design, or you find out why not. Change \
 each governing input by ±2 %: where a margin turns negative, recheck that calculation against its clause (method, \
