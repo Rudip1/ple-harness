@@ -32,3 +32,6 @@ env:
   # Secure G: inputs and a baseline in the register; the checker confirms broken hard constraints by a
   # second route (experiment e005; needs CONSTRAINT_REGISTER).
   SECURE_G: "1"
+  # Formulate then solve: one script, every option searched, validated, deliverables generated from the results
+  # (experiment e006).
+  FORMULATE_SOLVE: "1"

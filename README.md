@@ -60,6 +60,20 @@ deliverable beyond the uncertainty of the checker's method; an input counts as w
 Anything else is UNVERIFIED, and the agent changes the design for such a point only if it confirms it itself. The
 checker's read-only rule is advisory: it has no tool that writes, but its bash is not sandboxed.
 
+**Formulate then solve** (`FORMULATE_SOLVE: "1"`; off when unset). Once every hard constraint holds, the rest of an
+item's score measures how close the design comes to the certified optimum, against a naive compliant design, so a
+size chosen by judgement leaves points behind. For a task that asks for the best design or selection, the agent
+formulates the problem in one script that it reruns from the inputs after every change: the inputs with units and
+source, every option the documents allow, each hard constraint as a margin, and the objective exactly as the task
+defines it. It searches all the options (enumeration by default, since not every task container has scipy;
+`scipy.optimize` where present, followed by the buildable values on both sides of each result), validates the choice
+(options counted, margins positive, a finer grid, better than the first compliant design; a margin that turns negative
+under a ±2 % input change sends the model back to its clause, and where the clause leaves a choice of method it takes
+the conservative reading or states its choice), and generates the deliverables from the results by code, reading them
+back to compare the numbers. The register's reply repeats the rule once, when an objective is recorded, worded for
+design and selection tasks only. The harness adds no engineering of its own: it sets the process, and the task
+container's Python is the engine.
+
 **Long silent reasoning.** A model at its highest effort can reason for many minutes without sending a byte (about 19
 for Claude Opus 5.5 on a design task). The starter's 15-minute client timeout re-sent such a request, throwing the
 reasoning away; model calls now wait up to 29 minutes, just under the egress proxy's 30-minute cut of silent

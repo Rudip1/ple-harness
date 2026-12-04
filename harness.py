@@ -102,6 +102,15 @@ VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)", re.IGNORECASE)
 # mistakes; a problem is CONFIRMED (and the verdict FAIL) only when shown
 # against the deliverable, otherwise UNVERIFIED.
 SECURE_G = os.environ.get("SECURE_G", "") == "1"
+# Formulate then solve (FORMULATE_SOLVE=1). With every hard constraint met, the
+# rest of an item's score (O') measures how close the design comes to the
+# certified optimum, against a naive compliant design: a design chosen by
+# judgement leaves points behind. For a best-design or selection task the model
+# formulates the problem in one script (inputs, every option, constraints as
+# margins, the task's objective), searches all options (enumeration by default:
+# not every task container has scipy), validates the choice and generates the
+# deliverables from the results. The harness adds no engineering of its own.
+FORMULATE_SOLVE = os.environ.get("FORMULATE_SOLVE", "") == "1"
 # the label of each point the checker lists (the first on a line), counted for
 # the log
 POINT_RE = re.compile(r"^.*?\b(CONFIRMED|UNVERIFIED)\b", re.M)
@@ -304,6 +313,25 @@ DELIVERABLE_RULES = """
 - Record each deliverable with record_constraints (kind deliverable, with its exact path and format), and write a \
 first complete version of every deliverable early, then improve it: the files are what is graded, and the harness \
 checks that each one exists and opens before you finish."""
+
+FORMULATE_RULES = """
+- When the task asks for the best design or selection (least cost, weight, energy, ...), formulate before you \
+solve, in one script that you rerun from the start after every change: the inputs (with units and source), the \
+options for each choice (every size, rating, product or layout the documents allow), each hard constraint as a \
+margin that is positive when it holds, and the objective exactly as the task defines it (every cost term, period and \
+rate it names). Then search all the options: enumerate them (itertools.product, vectorised with numpy beyond about \
+100,000 combinations) up to about a million, after dropping the options that already break a constraint on their \
+own; or use scipy.optimize where the container has it (check with python3 -c "import scipy"; with no internet, \
+nothing can be installed): milp for many discrete choices, minimize for continuous sizes, then try the buildable \
+values on both sides of each result and recheck every margin.
+- Validate before you accept the result: count the options searched; every margin of the chosen design is positive; \
+a finer grid or step gives the same choice; it beats your first compliant design, or you find out why not. Change \
+each governing input by ±2 %: where a margin turns negative, recheck that calculation against its clause (method, \
+units, rounding), and where the clause leaves a choice of method, take the conservative reading or state your choice \
+in the report. Note the next-best options and why they lost.
+- Generate the deliverables from the script's results by code, with no number typed by hand, then open them again \
+and compare their numbers with the results. In a report, state the assumptions, the input revisions used and what \
+you did not check."""
 
 REPAIR_REQUEST = """These deliverables are missing or do not open:
 
@@ -1132,6 +1160,7 @@ class Agent:
       self.tools.append(register_tool(self.secure))
     self.register: list[dict[str, str]] = []  # from record_constraints
     self.baseline_nudged = False  # "No baseline yet" was said
+    self.formulate_nudged = False  # e006: "Objective recorded: formulate" said
     self.check_rounds = 0
     self.total_time: float | None = None  # the task's time at the start
     self.repair_rounds = 0
@@ -1170,7 +1199,8 @@ class Agent:
                     if self.secure
                     else REGISTER_RULES if CONSTRAINT_REGISTER else ""
                 )
-                + (DELIVERABLE_RULES if DELIVERABLE_CHECK else ""),
+                + (DELIVERABLE_RULES if DELIVERABLE_CHECK else "")
+                + (FORMULATE_RULES if FORMULATE_SOLVE else ""),
             ),
         },
         {"role": "user", "content": self.session.instruction},
@@ -1592,6 +1622,17 @@ class Agent:
             " make a simple, conservative one that meets every hard"
             " constraint and record it (kind baseline) before you optimise."
         )
+    if (
+        FORMULATE_SOLVE
+        and not self.formulate_nudged
+        and any(c["kind"] == "objective" for c in register)
+    ):
+      self.formulate_nudged = True
+      checks.append(
+          "Objective recorded: if the task asks for the best design or"
+          " selection, formulate it in one script and search every option"
+          " the documents allow before you choose, then validate the choice."
+      )
     counts = f"{hard} hard constraints" + (
         f", {len(inputs)} inputs" if self.secure else ""
     )
