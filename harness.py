@@ -34,7 +34,9 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
+import time
 import types
 from typing import Any
 
@@ -87,6 +89,68 @@ CHECK_MIN_SEC = 480
 FIX_RESERVE_SEC = 240
 CHECK_RESULT_CHARS = 12_000
 VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)", re.IGNORECASE)
+# Deliverable contract (DELIVERABLE_CHECK=1): the model records each deliverable
+# with its path (record_constraints, kind "deliverable"). Without a model call,
+# the harness checks that each one exists, is not empty and opens in its
+# format; it reminds the model once if none is ready after EARLY_SHARE of the
+# time, and before the final answer asks for a repair, for at most
+# MAX_REPAIR_ROUNDS rounds, each with REPAIR_MIN_SEC left before the summary.
+DELIVERABLE_CHECK = os.environ.get("DELIVERABLE_CHECK", "") == "1"
+MAX_REPAIR_ROUNDS = 2
+EARLY_SHARE = 0.35
+REPAIR_MIN_SEC = 120
+# Runs in the task container with its python3 (standard library only). Input:
+# JSON {paths, root, since}. Output: one JSON line, each path's problem ("" if
+# none) and how many files under root changed since the task started.
+DELIVERABLE_SCRIPT = r"""
+import csv, json, os, sys, zipfile
+OFFICE = (".docx", ".xlsx", ".xlsm", ".pptx")
+def problem(path):
+    if not os.path.exists(path):
+        return "missing"
+    if os.path.isdir(path):
+        return "" if any(f for _, _, f in os.walk(path)) else "an empty folder"
+    if os.path.getsize(path) == 0:
+        return "empty"
+    ext = os.path.splitext(path)[1].lower()
+    with open(path, "rb") as f:
+        head = f.read(8)
+    try:
+        if ext in OFFICE:
+            if not zipfile.is_zipfile(path):
+                return "not a valid %s file (not a zip package)" % ext[1:]
+            with zipfile.ZipFile(path) as z:
+                if "[Content_Types].xml" not in z.namelist():
+                    return "not a valid %s file (no [Content_Types].xml)" % ext[1:]
+        elif ext == ".pdf" and not head.startswith(b"%PDF-"):
+            return "not a PDF (no %PDF header)"
+        elif ext == ".zip" and not zipfile.is_zipfile(path):
+            return "not a zip archive"
+        elif ext == ".json":
+            with open(path, encoding="utf-8") as f:
+                json.load(f)
+        elif ext == ".csv":
+            with open(path, newline="", encoding="utf-8") as f:
+                if not next(csv.reader(f), None):
+                    return "a CSV file with no rows"
+        elif ext == ".png" and not head.startswith(b"\x89PNG"):
+            return "not a PNG image"
+        elif ext in (".jpg", ".jpeg") and not head.startswith(b"\xff\xd8"):
+            return "not a JPEG image"
+    except Exception as exc:
+        return "does not open as %s: %s: %s" % (ext[1:] or "a file", type(exc).__name__, str(exc)[:120])
+    return ""
+args = json.loads(sys.argv[1])
+changed = 0
+for top, dirs, files in os.walk(args["root"]):
+    dirs[:] = [d for d in dirs if not d.startswith(".")]
+    for name in files:
+        try:
+            changed += os.path.getmtime(os.path.join(top, name)) > args["since"]
+        except OSError:
+            pass
+print(json.dumps({"checked": [{"path": p, "problem": problem(p)} for p in args["paths"]], "changed": changed}))
+"""
 # The final message until the model writes one: graders read it.
 NO_SUMMARY = (
     "The task ended before a final summary was written. The deliverables are"
@@ -181,6 +245,21 @@ score, however good it is otherwise. Save a compliant version of each deliverabl
 compliant design scores higher. Check the constraints again after each change, and go back to the last compliant \
 version if a change breaks one.
 - When you answer with your summary, an independent checker reviews your deliverables against the constraints."""
+
+DELIVERABLE_RULES = """
+- Record each deliverable with record_constraints (kind deliverable, with its exact path and format), and write a \
+first complete version of every deliverable early, then improve it: the files are what is graded, and the harness \
+checks that each one exists and opens before you finish."""
+
+REPAIR_REQUEST = """These deliverables are missing or do not open:
+
+{problems}
+
+Write them now, at exactly these paths and in their formats; then answer with your updated summary."""
+
+EARLY_REMINDER = """[Over a third of the time has passed, and these deliverables are not ready:
+{problems}
+Write a first complete version of each now, then improve it: the files are what is graded.]"""
 
 CHECKER = """You independently check an engineer's deliverables in a Linux container: bash starts in {workdir} and \
 read_file reads files. The container has no internet access. Do not change, create or delete any file: only read and \
@@ -308,7 +387,8 @@ TOOLS = [
 REGISTER_TOOL = tool(
     "record_constraints",
     "Record the task's constraint register: every hard constraint, each"
-    " deliverable and the objective. The harness keeps it for the whole task"
+    " deliverable (with its path) and the objective. The harness keeps it for"
+    " the whole task"
     " (it survives context trimming) and checks your deliverables against it"
     " before you finish. Each call replaces the whole list.",
     ["constraints"],
@@ -332,6 +412,10 @@ REGISTER_TOOL = tool(
                 "check": {
                     "type": "string",
                     "description": "How to verify it in the deliverables.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "For a deliverable: its file path.",
                 },
             },
             "required": ["kind", "text"],
@@ -921,11 +1005,14 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
-    if CONSTRAINT_REGISTER:
+    if CONSTRAINT_REGISTER or DELIVERABLE_CHECK:
       self.tools.append(REGISTER_TOOL)
     self.register: list[dict[str, str]] = []  # from record_constraints
     self.check_rounds = 0
     self.total_time: float | None = None  # the task's time at the start
+    self.repair_rounds = 0
+    self.reminded = False  # the early reminder about deliverables was given
+    self.started = time.time()
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -939,6 +1026,7 @@ class Agent:
       )
     mcp = await self.connect_mcp()
     left = self.total_time = self.session.time_left()
+    self.started = time.time()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
     self.finish_margin = (
@@ -953,7 +1041,8 @@ class Agent:
                 workdir=self.session.workdir,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
-                register=REGISTER_RULES if CONSTRAINT_REGISTER else "",
+                register=(REGISTER_RULES if CONSTRAINT_REGISTER else "")
+                + (DELIVERABLE_RULES if DELIVERABLE_CHECK else ""),
             ),
         },
         {"role": "user", "content": self.session.instruction},
@@ -1003,8 +1092,8 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
-          if CONSTRAINT_REGISTER and visible(reply.text) and await self.check():
-            nudges, head = 0, ""  # the checker found problems: fix them
+          if visible(reply.text) and await self.before_finishing():
+            nudges, head = 0, ""  # a check found problems: fix them
             continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
@@ -1034,6 +1123,20 @@ class Agent:
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+      if (
+          DELIVERABLE_CHECK
+          and not self.reminded
+          and left is not None
+          and self.total_time
+          and left < (1 - EARLY_SHARE) * self.total_time
+      ):
+        self.reminded = True
+        problems = await self.deliverable_problems()
+        if problems:
+          await self.session.log(f"deliverables: early reminder {problems[:200]}")
+          self.messages[-1]["content"] += "\n" + EARLY_REMINDER.format(
+              problems=problems
+          )
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1068,6 +1171,71 @@ class Agent:
     except (CutOff, openai.OpenAIError, OutOfTime):
       text = ""
     return text or self.session.final_message
+
+  async def before_finishing(self) -> bool:
+    """Runs the checks due when the model answers with its summary.
+
+    Returns:
+      `True` if one found problems; they are then in the conversation to fix.
+    """
+    if DELIVERABLE_CHECK and await self.repair_deliverables():
+      return True
+    return CONSTRAINT_REGISTER and await self.check()
+
+  async def repair_deliverables(self) -> bool:
+    """Asks for a repair when a deliverable is missing or does not open."""
+    if self.repair_rounds >= MAX_REPAIR_ROUNDS:
+      return False
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + REPAIR_MIN_SEC:
+      return False
+    problems = await self.deliverable_problems()
+    if not problems:
+      return False
+    self.repair_rounds += 1
+    await self.session.log(
+        f"deliverables: repair {self.repair_rounds}: {problems[:300]}"
+    )
+    self.messages.append(
+        {"role": "user", "content": REPAIR_REQUEST.format(problems=problems)}
+    )
+    return True
+
+  async def deliverable_problems(self) -> str | None:
+    """Checks the recorded deliverables in the task container (no model call).
+
+    Returns:
+      The problems, one per line; `""` when there are none; `None` when the
+      check could not run (no python3 in the container, an error).
+    """
+    paths = [
+        self.path(c["path"])
+        for c in self.register
+        if c.get("kind") == "deliverable" and c.get("path")
+    ]
+    args = {
+        "paths": paths,
+        "root": self.session.workdir,
+        "since": self.started - 5,
+    }
+    command = (
+        f"python3 - {shlex.quote(json.dumps(args))} <<'PLE_DELIVERABLES'\n"
+        f"{DELIVERABLE_SCRIPT}\nPLE_DELIVERABLES"
+    )
+    try:
+      result = await self.session.exec(command, 60)
+      report = json.loads(result["output"].strip().splitlines()[-1])
+      checked = report["checked"]
+    except (taskbridge.TaskError, ValueError, IndexError, KeyError,
+            TypeError) as exc:
+      await self.session.log(f"deliverables: check failed ({exc})")
+      return None
+    lines = [f"- {c['path']}: {c['problem']}" for c in checked if c["problem"]]
+    if not paths and not report.get("changed"):
+      lines.append(
+          f"- No file under {self.session.workdir} has been written yet."
+      )
+    return "\n".join(lines)
 
   async def check(self) -> bool:
     """Has an independent checker review the deliverables before finishing.
@@ -1185,18 +1353,27 @@ class Agent:
         continue
       register.append({
           key: str(item.get(key, "")).strip()
-          for key in ("kind", "text", "source", "check")
+          for key in ("kind", "text", "source", "check", "path")
       })
     self.register = register
     hard = sum(1 for c in register if c["kind"] in ("hard", ""))
     await self.session.log(
         f"register: {len(register)} entries, {hard} hard constraints"
     )
+    files = sum(1 for c in register if c["kind"] == "deliverable" and c["path"])
+    checks = []
+    if CONSTRAINT_REGISTER:
+      checks.append(
+          "Meet every hard constraint with a margin before you optimise."
+      )
+    if DELIVERABLE_CHECK:
+      checks.append(
+          f"{files} deliverable paths: write a first version of each early."
+      )
     return (
-        f"Recorded {len(register)} entries ({hard} hard constraints). Meet"
-        " every hard constraint with a margin before you optimise; they are"
-        " checked before you finish."
-    )
+        f"Recorded {len(register)} entries ({hard} hard constraints). "
+        + " ".join(checks)
+    ).strip()
 
   def register_text(self) -> str:
     """The register as a numbered list."""
@@ -1207,6 +1384,8 @@ class Agent:
         line += f" (source: {c['source']})"
       if c.get("check"):
         line += f"; check: {c['check']}"
+      if c.get("path"):
+        line += f"; path: {c['path']}"
       lines.append(line)
     return "\n".join(lines)
 
@@ -1801,7 +1980,9 @@ class Agent:
           "write_file": self.write_file,
           "edit_file": self.edit_file,
           "record_constraints": (
-              self.record_constraints if CONSTRAINT_REGISTER else None
+              self.record_constraints
+              if CONSTRAINT_REGISTER or DELIVERABLE_CHECK
+              else None
           ),
       }.get(name)
       return (

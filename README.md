@@ -29,3 +29,13 @@ optimises. The harness keeps the register through context compaction. When the a
 checker in a fresh conversation (the task, the register and the summary only; read-only tools) reviews the
 deliverables and returns `VERDICT: PASS` or a list of problems, which the agent then fixes: at most two rounds,
 and only while enough time is left for a fix.
+
+**Deliverable contract** (`DELIVERABLE_CHECK: "1"`; off when unset). Graders read the deliverable files, so a missing
+or unreadable file scores nothing however good the work behind it. The agent records each deliverable with its path
+(`record_constraints`, kind `deliverable`). Without a model call, the harness runs a short standard-library Python
+check in the task container: each file exists, is not empty and opens in its format (Office files are zip packages,
+PDFs start with `%PDF`, JSON and CSV parse). If none is ready after a third of the time, the agent is reminded once
+to write a first version. When the agent answers with its summary, a missing or broken deliverable gets a repair
+turn (at most two) before the independent check. Without recorded paths, the check only asks that some file was
+written.
+

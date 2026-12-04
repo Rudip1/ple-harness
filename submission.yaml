@@ -24,3 +24,5 @@ env:
   COMPACT_AT_TOKENS: "90000"
   # Constraint register and independent check before finishing (experiment e002).
   CONSTRAINT_REGISTER: "1"
+  # Deliverable contract: files checked to exist and open before finishing (experiment e003).
+  DELIVERABLE_CHECK: "1"
