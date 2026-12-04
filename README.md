@@ -45,3 +45,8 @@ no answer). The starter counted such turns as empty, and two in a row ended the 
 `reasoning_effort` one level down (`max`, `high`, `medium`, `low`; `xhigh` is skipped because not every endpoint
 takes it) and tells the model to take one concrete step; after four in a row the empty-turn rule applies again.
 
+**Long silent reasoning.** A model at its highest effort can reason for many minutes without sending a byte (about 19
+for Claude Opus 5.5 on a design task). The starter's 15-minute client timeout re-sent such a request, throwing the
+reasoning away; model calls now wait up to 29 minutes, just under the egress proxy's 30-minute cut of silent
+connections.
+

@@ -151,6 +151,12 @@ for top, dirs, files in os.walk(args["root"]):
             pass
 print(json.dumps({"checked": [{"path": p, "problem": problem(p)} for p in args["paths"]], "changed": changed}))
 """
+# How long a model call may go without a byte before it is retried. A model
+# at its highest effort can reason silently for many minutes (seen: about 19
+# for Claude Opus 5.5), so this sits just under the egress proxy's 30-minute
+# cut of silent connections rather than at 15 minutes, where the retry would
+# throw the reasoning away and start it again.
+MODEL_TIMEOUT_SEC = 1740
 # Reasoning overflow (THINKING_FALLBACK=1): a turn cut off at the output limit
 # before any visible output (the model's reasoning filled the limit) is not an
 # empty turn. The next call asks for the next lower effort on EFFORT_LADDER
@@ -230,7 +236,7 @@ client = openai.AsyncOpenAI(
     base_url=os.environ.get("MODEL_BASE_URL"),
     api_key=os.environ.get("MODEL_API_KEY") or "none",
     max_retries=0,
-    timeout=900,
+    timeout=MODEL_TIMEOUT_SEC,
 )
 
 SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
