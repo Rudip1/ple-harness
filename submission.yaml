@@ -22,3 +22,5 @@ serve: /opt/harness/venv/bin/python {src}/serve.py
 # tuning it is one of the planned ablations).
 env:
   COMPACT_AT_TOKENS: "90000"
+  # Constraint register and independent check before finishing (experiment e002).
+  CONSTRAINT_REGISTER: "1"

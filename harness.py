@@ -71,6 +71,22 @@ RETRY_WAITS = (5, 15, 30, 60, 120)
 # A timed task waits out an outage longer than RETRY_WAITS at its last
 # interval, for at most this many seconds in a row.
 MAX_OUTAGE_SEC = 1800
+# Constraint register and independent check (CONSTRAINT_REGISTER=1): the model
+# records the task's hard constraints, deliverables and objective with
+# record_constraints; before it finishes, a checker in a fresh conversation
+# (task, register and summary only, read-only tools) reviews the deliverables,
+# and the model fixes what it finds, for at most MAX_CHECK_ROUNDS rounds.
+CONSTRAINT_REGISTER = os.environ.get("CONSTRAINT_REGISTER", "") == "1"
+MAX_CHECK_ROUNDS = 2
+CHECK_STEPS = 16  # model calls one check may make
+# A check starts only with this share of the task's time left, and at least
+# CHECK_MIN_SEC; it stops FIX_RESERVE_SEC before the summary margin, leaving
+# time to fix what it found.
+CHECK_SHARE = 0.15
+CHECK_MIN_SEC = 480
+FIX_RESERVE_SEC = 240
+CHECK_RESULT_CHARS = 12_000
+VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)", re.IGNORECASE)
 # The final message until the model writes one: graders read it.
 NO_SUMMARY = (
     "The task ended before a final summary was written. The deliverables are"
@@ -149,11 +165,55 @@ How to work:
 improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
+- Before you finish, open every deliverable again and check that it is complete and readable.{register}
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
 and the key results. That answer is graded together with your files."""
+
+REGISTER_RULES = """
+- Before you design, call record_constraints with every hard constraint the task and its documents set (each shall \
+or must, limit, code clause or acceptance criterion, with its value and units), each deliverable and the objective. \
+Call it again when you find more.
+- Meet every hard constraint first, with a small margin: a design that breaks even one loses most of the task's \
+score, however good it is otherwise. Save a compliant version of each deliverable early.
+- Then improve the objective (cost, weight, energy, time, ...) while every hard constraint still holds: a better \
+compliant design scores higher. Check the constraints again after each change, and go back to the last compliant \
+version if a change breaks one.
+- When you answer with your summary, an independent checker reviews your deliverables against the constraints."""
+
+CHECKER = """You independently check an engineer's deliverables in a Linux container: bash starts in {workdir} and \
+read_file reads files. The container has no internet access. Do not change, create or delete any file: only read and \
+compute.
+
+You get the task, the engineer's constraint register and the engineer's summary. Check the deliverables themselves, \
+not the summary's claims: open each deliverable, recompute the key numbers with code where you can, and compare \
+every hard constraint with its limit, units included. Check that each deliverable is where the task asks, in the \
+format it asks for, and opens.
+
+End with your verdict on a line of its own: VERDICT: PASS if every hard constraint holds and every deliverable is in \
+place; otherwise VERDICT: FAIL, followed by a numbered list of the problems: the requirement, the value you found \
+against its limit, and what to fix. List only problems you verified; mark anything you could not check UNVERIFIED."""
+
+CHECK_REQUEST = """# Task
+{instruction}
+
+# Constraint register
+{register}
+
+# The engineer's summary
+{summary}
+
+Check the deliverables now."""
+
+NO_REGISTER = "(none recorded: take the hard constraints from the task and its files)"
+
+FIX_REQUEST = """An independent check of your deliverables against the constraints found these problems:
+
+{issues}
+
+Fix them now, hard constraints first and with a margin, without breaking anything that already holds. Then check \
+your deliverables again and answer with your updated summary."""
 
 MCP_DIRECT = """
 
@@ -245,6 +305,39 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+REGISTER_TOOL = tool(
+    "record_constraints",
+    "Record the task's constraint register: every hard constraint, each"
+    " deliverable and the objective. The harness keeps it for the whole task"
+    " (it survives context trimming) and checks your deliverables against it"
+    " before you finish. Each call replaces the whole list.",
+    ["constraints"],
+    constraints={
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "kind": {
+                    "type": "string",
+                    "enum": ["hard", "soft", "deliverable", "objective"],
+                },
+                "text": {
+                    "type": "string",
+                    "description": "The requirement, with its value and units.",
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Where it comes from: file and clause.",
+                },
+                "check": {
+                    "type": "string",
+                    "description": "How to verify it in the deliverables.",
+                },
+            },
+            "required": ["kind", "text"],
+        },
+    },
+)
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -828,6 +921,11 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    if CONSTRAINT_REGISTER:
+      self.tools.append(REGISTER_TOOL)
+    self.register: list[dict[str, str]] = []  # from record_constraints
+    self.check_rounds = 0
+    self.total_time: float | None = None  # the task's time at the start
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -840,7 +938,7 @@ class Agent:
           workdir=self.session.workdir
       )
     mcp = await self.connect_mcp()
-    left = self.session.time_left()
+    left = self.total_time = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
     self.finish_margin = (
@@ -855,6 +953,7 @@ class Agent:
                 workdir=self.session.workdir,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
+                register=REGISTER_RULES if CONSTRAINT_REGISTER else "",
             ),
         },
         {"role": "user", "content": self.session.instruction},
@@ -904,6 +1003,9 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          if CONSTRAINT_REGISTER and visible(reply.text) and await self.check():
+            nudges, head = 0, ""  # the checker found problems: fix them
+            continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -966,6 +1068,147 @@ class Agent:
     except (CutOff, openai.OpenAIError, OutOfTime):
       text = ""
     return text or self.session.final_message
+
+  async def check(self) -> bool:
+    """Has an independent checker review the deliverables before finishing.
+
+    Returns:
+      `True` if it found problems; they are then in the conversation to fix.
+    """
+    if self.check_rounds >= MAX_CHECK_ROUNDS:
+      return False
+    left = self.session.time_left()
+    if left is not None and left < max(
+        CHECK_SHARE * (self.total_time or 0), CHECK_MIN_SEC
+    ):
+      await self.session.log("check: skipped, too little time left")
+      return False
+    self.check_rounds += 1
+    issues = await self.checker_verdict()
+    if issues is None:
+      await self.session.log("check: no verdict, the summary stands")
+      return False
+    if not issues:
+      await self.session.log(f"check {self.check_rounds}: PASS")
+      return False
+    await self.session.log(f"check {self.check_rounds}: FAIL {issues[:300]}")
+    self.messages.append(
+        {"role": "user", "content": FIX_REQUEST.format(issues=issues)}
+    )
+    return True
+
+  async def checker_verdict(self) -> str | None:
+    """Runs the checker in a fresh conversation with read-only tools.
+
+    Returns:
+      `""` for a pass, the problems found for a fail, or `None` without a
+      verdict (no time, the model failing, or no verdict line).
+    """
+    checker = Agent(self.session)
+    readers = ("bash", "read_file")
+    checker.tools = [t for t in TOOLS if t["function"]["name"] in readers]
+    for setting in (  # what this agent learned about the endpoint
+        "effort", "token_limit", "responses", "output_ceiling", "max_output",
+        "context_window",
+    ):
+      setattr(checker, setting, getattr(self, setting))
+    checker.finish_margin = self.finish_margin + (
+        FIX_RESERVE_SEC if self.session.time_left() is not None else 0
+    )
+    checker.messages = [
+        {
+            "role": "system",
+            "content": CHECKER.format(workdir=self.session.workdir),
+        },
+        {
+            "role": "user",
+            "content": CHECK_REQUEST.format(
+                instruction=self.session.instruction,
+                register=self.register_text() or NO_REGISTER,
+                summary=self.session.final_message,
+            ),
+        },
+    ]
+    for step in range(CHECK_STEPS + 1):
+      left = self.session.time_left()
+      if left is not None and left < checker.finish_margin:
+        return None
+      if step == CHECK_STEPS:  # out of steps: ask for the verdict
+        checker.messages.append(
+            {"role": "user", "content": "Stop checking and give your verdict."}
+        )
+      try:
+        reply = await checker.complete(
+            tool_choice="none" if step == CHECK_STEPS else "auto"
+        )
+      except (CutOff, OutOfTime, openai.OpenAIError) as exc:
+        await self.session.log(f"check: model call failed ({str(exc)[:200]})")
+        return None
+      if reply.text or reply.calls:
+        checker.messages.append(reply.message())
+      if not reply.calls:
+        return self.verdict(visible(reply.text))
+      for call in reply.calls.values():
+        args = parse_arguments(call)
+        if call["name"] not in readers:
+          result = "error: the checker can only read files (bash, read_file)"
+        elif isinstance(args, dict):
+          result = clip(
+              await checker.run_tool(call["name"], args), CHECK_RESULT_CHARS
+          )
+        else:
+          result = args
+        checker.messages.append(
+            {"role": "tool", "tool_call_id": call["id"], "content": result}
+        )
+    return None
+
+  @staticmethod
+  def verdict(text: str) -> str | None:
+    """`""` for VERDICT: PASS, the problems for FAIL, `None` without one."""
+    found = list(VERDICT_RE.finditer(text))
+    if not found:
+      return None
+    if found[-1].group(1).upper() == "PASS":
+      return ""
+    return text[found[-1].end():].strip() or text[: found[-1].start()].strip()
+
+  async def record_constraints(self, constraints: list[Any]) -> str:
+    """Keeps the model's constraint register (the record_constraints tool)."""
+    if not isinstance(constraints, list):
+      raise ValueError("constraints must be a list")
+    register = []
+    for item in constraints:
+      if isinstance(item, str):
+        item = {"kind": "hard", "text": item}
+      if not isinstance(item, dict) or not str(item.get("text", "")).strip():
+        continue
+      register.append({
+          key: str(item.get(key, "")).strip()
+          for key in ("kind", "text", "source", "check")
+      })
+    self.register = register
+    hard = sum(1 for c in register if c["kind"] in ("hard", ""))
+    await self.session.log(
+        f"register: {len(register)} entries, {hard} hard constraints"
+    )
+    return (
+        f"Recorded {len(register)} entries ({hard} hard constraints). Meet"
+        " every hard constraint with a margin before you optimise; they are"
+        " checked before you finish."
+    )
+
+  def register_text(self) -> str:
+    """The register as a numbered list."""
+    lines = []
+    for n, c in enumerate(self.register, 1):
+      line = f"{n}. [{c['kind'] or 'hard'}] {c['text']}"
+      if c.get("source"):
+        line += f" (source: {c['source']})"
+      if c.get("check"):
+        line += f"; check: {c['check']}"
+      lines.append(line)
+    return "\n".join(lines)
 
   async def connect_mcp(self) -> str:
     """Connects to the task's MCP servers and registers their tools.
@@ -1557,6 +1800,9 @@ class Agent:
           "read_file": self.read_file,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
+          "record_constraints": (
+              self.record_constraints if CONSTRAINT_REGISTER else None
+          ),
       }.get(name)
       return (
           clip(await handler(**args))
@@ -1767,6 +2013,11 @@ class Agent:
       return bool(cuts)
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
+    if self.register:
+      text += (
+          "\n\nYour constraint register (kept by the harness):\n"
+          + self.register_text()
+      )
     self.messages = (
         self.messages[:2]
         + [{
