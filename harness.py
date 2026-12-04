@@ -151,6 +151,21 @@ for top, dirs, files in os.walk(args["root"]):
             pass
 print(json.dumps({"checked": [{"path": p, "problem": problem(p)} for p in args["paths"]], "changed": changed}))
 """
+# Reasoning overflow (THINKING_FALLBACK=1): a turn cut off at the output limit
+# before any visible output (the model's reasoning filled the limit) is not an
+# empty turn. The next call asks for the next lower effort on EFFORT_LADDER
+# (xhigh is skipped: not every endpoint takes it, and a refused level makes the
+# harness drop the parameter, which the gateway answers with the model's
+# highest), and the model is told to act. After MAX_OVERFLOWS in a row the
+# empty-turn rule applies again.
+THINKING_FALLBACK = os.environ.get("THINKING_FALLBACK", "") == "1"
+EFFORT_LADDER = ("max", "high", "medium", "low")
+MAX_OVERFLOWS = 4
+OVERFLOW_NOTE = (
+    "Your reasoning used the whole {limit}-token output limit before you acted."
+    " Take one concrete step now: a tool call, or write what you have so far to"
+    " a file; you can refine it in later steps."
+)
 # The final message until the model writes one: graders read it.
 NO_SUMMARY = (
     "The task ended before a final summary was written. The deliverables are"
@@ -1002,6 +1017,7 @@ class Agent:
     self.token_limit = "max_completion_tokens"
     # empty once an endpoint refuses it
     self.effort = {"reasoning_effort": EFFORT}
+    self.overflows = 0  # turns in a row whose reasoning filled the output limit
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
@@ -1077,6 +1093,27 @@ class Agent:
       text = visible(head + reply.text)
       if text:
         self.session.final_message = text
+      if visible(reply.text) or reply.calls:
+        self.overflows = 0
+      if (
+          THINKING_FALLBACK
+          and not reply.calls
+          and reply.finish == "length"
+          and not visible(reply.text)
+          and self.overflows < MAX_OVERFLOWS
+      ):
+        self.overflows += 1
+        level = self.lower_effort()
+        await self.session.log(
+            f"reasoning filled the {self.max_output}-token output limit"
+            f" ({self.overflows} in a row); effort now"
+            f" {level or self.effort.get('reasoning_effort', 'default')}"
+        )
+        self.messages.append({
+            "role": "user",
+            "content": OVERFLOW_NOTE.format(limit=self.max_output),
+        })
+        continue
       if not reply.calls:
         if visible(reply.text) and reply.finish == "length":
           # cut off at the output limit: ask for the rest, and reset the
@@ -1636,6 +1673,20 @@ class Agent:
       return False
     self.token_limit = "max_tokens"
     return True
+
+  def lower_effort(self) -> str | None:
+    """Steps `reasoning_effort` one level down EFFORT_LADDER.
+
+    Returns:
+      The new level, or `None` when there is no lower level to step to (the
+      lowest already, a level off the ladder, or no effort sent at all).
+    """
+    level = self.effort.get("reasoning_effort")
+    if level not in EFFORT_LADDER or level == EFFORT_LADDER[-1]:
+      return None
+    lower = EFFORT_LADDER[EFFORT_LADDER.index(level) + 1]
+    self.effort = {**self.effort, "reasoning_effort": lower}
+    return lower
 
   def drop_effort(self, error: str) -> bool:
     """Stops sending `reasoning_effort` once an endpoint refuses it.

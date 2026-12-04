@@ -39,3 +39,9 @@ to write a first version. When the agent answers with its summary, a missing or 
 turn (at most two) before the independent check. Without recorded paths, the check only asks that some file was
 written.
 
+**Reasoning overflow** (`THINKING_FALLBACK: "1"`; off when unset). At its highest effort a model can spend the whole
+output limit on reasoning and return no visible output (seen on Claude Opus 5.5 at `max`: 32,000 tokens of reasoning,
+no answer). The starter counted such turns as empty, and two in a row ended the task. Now such a turn steps
+`reasoning_effort` one level down (`max`, `high`, `medium`, `low`; `xhigh` is skipped because not every endpoint
+takes it) and tells the model to take one concrete step; after four in a row the empty-turn rule applies again.
+

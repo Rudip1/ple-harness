@@ -26,3 +26,5 @@ env:
   CONSTRAINT_REGISTER: "1"
   # Deliverable contract: files checked to exist and open before finishing (experiment e003).
   DELIVERABLE_CHECK: "1"
+  # Reasoning overflow: step the effort down instead of ending the task (experiment e004).
+  THINKING_FALLBACK: "1"
