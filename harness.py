@@ -89,6 +89,22 @@ CHECK_MIN_SEC = 480
 FIX_RESERVE_SEC = 240
 CHECK_RESULT_CHARS = 12_000
 VERDICT_RE = re.compile(r"VERDICT:\s*(PASS|FAIL)", re.IGNORECASE)
+# Secure G (SECURE_G=1, with CONSTRAINT_REGISTER=1). G is the grader's factor
+# that is 1 only when every hard constraint holds; it multiplies the whole
+# optimisation share of a task's score. The register also takes the inputs the
+# design rests on (value, unit, source, revision: projects carry superseded
+# revisions and conflicting documents) and a baseline: a deliberately simple,
+# conservative design that meets every hard constraint, saved early, the floor
+# to fall back to and the reference an optimised design must beat. The checker
+# checks the governing inputs against their sources and recomputes the
+# governing margins by a route of its own (closed form, bound, estimate, units)
+# instead of rerunning the engineer's scripts, which would repeat their
+# mistakes; a problem is CONFIRMED (and the verdict FAIL) only when shown
+# against the deliverable, otherwise UNVERIFIED.
+SECURE_G = os.environ.get("SECURE_G", "") == "1"
+# the label of each point the checker lists (the first on a line), counted for
+# the log
+POINT_RE = re.compile(r"^.*?\b(CONFIRMED|UNVERIFIED)\b", re.M)
 # Deliverable contract (DELIVERABLE_CHECK=1): the model records each deliverable
 # with its path (record_constraints, kind "deliverable"). Without a model call,
 # the harness checks that each one exists, is not empty and opens in its
@@ -267,6 +283,23 @@ compliant design scores higher. Check the constraints again after each change, a
 version if a change breaks one.
 - When you answer with your summary, an independent checker reviews your deliverables against the constraints."""
 
+SECURE_RULES = """
+- Before you design, call record_constraints with every hard constraint the task and its documents set (each shall \
+or must, limit, code clause or acceptance criterion, with its value and units), each input the design rests on (a \
+load, dimension, rating, price or property: its value, unit, source file and clause, and revision), each deliverable \
+and the objective. Where documents disagree or come in several revisions, find out which one governs (usually the \
+latest issue, or the one the task names) and record what it supersedes. Call it again when you find more.
+- If the task asks for a design or a selection, first make a baseline: a deliberately simple, conservative design \
+that meets every hard constraint with a clear margin (oversized rather than clever). Write it to the deliverables, \
+keep a copy outside them (for example under /tmp), and record it (kind baseline: the design, its objective value and \
+the copy's path). A design that breaks even one hard constraint loses most of the task's score, however good it is \
+otherwise.
+- Then improve the objective (cost, weight, energy, time, ...) while every hard constraint still holds: a better \
+compliant design scores higher. Recheck the constraints after each change, replace the deliverables only with a \
+design that passes, and go back to the last compliant version if a change breaks one.
+- When you answer with your summary, an independent checker checks the governing inputs against their sources and \
+recomputes the governing margins from your deliverables."""
+
 DELIVERABLE_RULES = """
 - Record each deliverable with record_constraints (kind deliverable, with its exact path and format), and write a \
 first complete version of every deliverable early, then improve it: the files are what is graded, and the harness \
@@ -295,6 +328,36 @@ End with your verdict on a line of its own: VERDICT: PASS if every hard constrai
 place; otherwise VERDICT: FAIL, followed by a numbered list of the problems: the requirement, the value you found \
 against its limit, and what to fix. List only problems you verified; mark anything you could not check UNVERIFIED."""
 
+SECURE_CHECKER = """You independently check an engineer's deliverables in a Linux container: bash starts in {workdir} \
+and read_file reads files. The container has no internet access. Do not change, create or delete any file: only read \
+and compute (run python3 with the code on its command line or in a heredoc).
+
+You get the task, the engineer's constraint register and the engineer's summary. A design that breaks even one hard \
+constraint loses most of its score, so find any that is broken; a false alarm costs too, because the engineer will \
+then change a design that was right. You have {steps} turns (a turn can run several tools at once): spend about a \
+quarter of them on step 1, a quarter on step 2 and half on step 3, and reach step 3 even if steps 1 and 2 are not \
+exhaustive. Work in this order:
+1. Deliverables: each is where the task asks, in the format it asks for, and opens, and they agree with each other. \
+Read the design from the deliverables themselves (the graded files), not from the summary or the engineer's scripts.
+2. Inputs: for the inputs the design is most sensitive to, open the source the register gives and check the value, \
+its units, and that no later revision, addendum or other document of the task supersedes it.
+3. Governing margins: take the two or three hard constraints closest to their limits (or that the optimisation \
+pushed against) and recompute each by a route of your own, different from the engineer's: a closed-form hand \
+calculation, a conservative bound, an independent estimate or a units check, as a short python3 snippet. Do not \
+rerun the engineer's scripts: they would repeat the same mistakes. Check the other hard constraints more briefly, \
+including any the task sets that the register misses.
+
+A problem is CONFIRMED only when you read the value in the deliverable and your own route shows that it breaks the \
+limit by more than the uncertainty of your method, or when a deliverable is missing, does not open or contradicts \
+another. A wrong or superseded input is CONFIRMED only when you cite both places (the value the deliverable uses, and \
+the governing source with its file, clause and revision) and show that the deliverable uses the other value; say \
+whether it changes a governing margin. Anything else you suspect is UNVERIFIED.
+
+End with your verdict on a line of its own: VERDICT: FAIL if at least one problem is CONFIRMED, otherwise VERDICT: \
+PASS. After it, a numbered list of the problems, each starting with CONFIRMED or UNVERIFIED: the requirement, the \
+value in the deliverable (file and place) against its limit, how you computed it, and for a confirmed one what to \
+fix."""
+
 CHECK_REQUEST = """# Task
 {instruction}
 
@@ -314,6 +377,15 @@ FIX_REQUEST = """An independent check of your deliverables against the constrain
 
 Fix them now, hard constraints first and with a margin, without breaking anything that already holds. Then check \
 your deliverables again and answer with your updated summary."""
+
+SECURE_FIX_REQUEST = """An independent check of your deliverables found these problems:
+
+{issues}
+
+Fix each CONFIRMED problem now, hard constraints first and with a margin, without breaking anything that already \
+holds; if you cannot fix one in the time left, restore your last version that meets every hard constraint (your \
+baseline at worst, once you have checked that it does). Look into each UNVERIFIED point yourself and change the \
+design only if you confirm it. Then check your deliverables again and answer with your updated summary."""
 
 MCP_DIRECT = """
 
@@ -405,44 +477,72 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
-REGISTER_TOOL = tool(
-    "record_constraints",
-    "Record the task's constraint register: every hard constraint, each"
-    " deliverable (with its path) and the objective. The harness keeps it for"
-    " the whole task"
-    " (it survives context trimming) and checks your deliverables against it"
-    " before you finish. Each call replaces the whole list.",
-    ["constraints"],
-    constraints={
-        "type": "array",
-        "items": {
-            "type": "object",
-            "properties": {
-                "kind": {
-                    "type": "string",
-                    "enum": ["hard", "soft", "deliverable", "objective"],
-                },
-                "text": {
-                    "type": "string",
-                    "description": "The requirement, with its value and units.",
-                },
-                "source": {
-                    "type": "string",
-                    "description": "Where it comes from: file and clause.",
-                },
-                "check": {
-                    "type": "string",
-                    "description": "How to verify it in the deliverables.",
-                },
-                "path": {
-                    "type": "string",
-                    "description": "For a deliverable: its file path.",
-                },
-            },
-            "required": ["kind", "text"],
-        },
-    },
-)
+def register_tool(secure: bool) -> dict[str, Any]:
+  """The record_constraints tool; `secure` adds inputs and a baseline (e005)."""
+
+  def string(description: str) -> dict[str, str]:
+    return {"type": "string", "description": description}
+
+  kinds = ["hard", "soft", "deliverable", "objective"]
+  entry = {
+      "kind": {"type": "string", "enum": kinds},
+      "text": string("The requirement, with its value and units."),
+      "source": string("Where it comes from: file and clause."),
+      "check": string("How to verify it in the deliverables."),
+      "path": string("For a deliverable: its file path."),
+  }
+  about = (
+      "every hard constraint, each deliverable (with its path) and the"
+      " objective"
+  )
+  if secure:
+    entry["kind"] = {"type": "string", "enum": kinds + ["input", "baseline"]}
+    entry.update(
+        text=string(
+            "The requirement, with its value and units; for an input, what"
+            " it is; for the baseline, the design."
+        ),
+        source=string(
+            "Where it comes from: file and clause (page, table, sheet or"
+            " drawing)."
+        ),
+        path=string(
+            "For a deliverable: its file path; for the baseline: where its"
+            " copy is."
+        ),
+        value=string(
+            "For an input: its value; for the baseline: its objective value."
+        ),
+        unit=string("The unit of value."),
+        revision=string(
+            "For an input: its document's revision or date, and what it"
+            " supersedes."
+        ),
+    )
+    about = (
+        "every hard constraint, the inputs the design rests on, each"
+        " deliverable (with its path), the baseline design and the objective"
+    )
+  return tool(
+      "record_constraints",
+      f"Record the task's constraint register: {about}. The harness keeps it"
+      " for the whole task (it survives context trimming) and checks your"
+      " deliverables against it before you finish. Each call replaces the"
+      " whole list.",
+      ["constraints"],
+      constraints={
+          "type": "array",
+          "items": {
+              "type": "object",
+              "properties": entry,
+              "required": ["kind", "text"],
+          },
+      },
+  )
+
+
+REGISTER_FIELDS = ("kind", "text", "source", "check", "path", "value", "unit",
+                   "revision")
 MCP_TOOLS = [
     tool(
         "mcp_find",
@@ -1027,9 +1127,11 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self.secure = CONSTRAINT_REGISTER and SECURE_G  # e005, inside e002
     if CONSTRAINT_REGISTER or DELIVERABLE_CHECK:
-      self.tools.append(REGISTER_TOOL)
+      self.tools.append(register_tool(self.secure))
     self.register: list[dict[str, str]] = []  # from record_constraints
+    self.baseline_nudged = False  # "No baseline yet" was said
     self.check_rounds = 0
     self.total_time: float | None = None  # the task's time at the start
     self.repair_rounds = 0
@@ -1063,7 +1165,11 @@ class Agent:
                 workdir=self.session.workdir,
                 mcp=mcp,
                 minutes=int(left / 60) if left else "unlimited",
-                register=(REGISTER_RULES if CONSTRAINT_REGISTER else "")
+                register=(
+                    SECURE_RULES
+                    if self.secure
+                    else REGISTER_RULES if CONSTRAINT_REGISTER else ""
+                )
                 + (DELIVERABLE_RULES if DELIVERABLE_CHECK else ""),
             ),
         },
@@ -1256,6 +1362,31 @@ class Agent:
         for c in self.register
         if c.get("kind") == "deliverable" and c.get("path")
     ]
+    report = await self.file_check(paths)
+    if report is None:
+      return None
+    lines = [
+        f"- {c['path']}: {c['problem']}"
+        for c in report["checked"]
+        if c["problem"]
+    ]
+    if not paths and not report.get("changed"):
+      lines.append(
+          f"- No file under {self.session.workdir} has been written yet."
+      )
+    return "\n".join(lines)
+
+  async def file_check(self, paths: list[str]) -> dict[str, Any] | None:
+    """Runs DELIVERABLE_SCRIPT on `paths` in the task container (no model call).
+
+    Args:
+      paths: Absolute paths of the files or folders to check.
+
+    Returns:
+      Its report, `{"checked": [{"path": ..., "problem": ...}], "changed": n}`
+      (a problem is `""` when there is none), or `None` when the check could
+      not run (no python3 in the container, an error).
+    """
     args = {
         "paths": paths,
         "root": self.session.workdir,
@@ -1268,17 +1399,12 @@ class Agent:
     try:
       result = await self.session.exec(command, 60)
       report = json.loads(result["output"].strip().splitlines()[-1])
-      checked = report["checked"]
+      report["checked"] = list(report["checked"])
     except (taskbridge.TaskError, ValueError, IndexError, KeyError,
             TypeError) as exc:
       await self.session.log(f"deliverables: check failed ({exc})")
       return None
-    lines = [f"- {c['path']}: {c['problem']}" for c in checked if c["problem"]]
-    if not paths and not report.get("changed"):
-      lines.append(
-          f"- No file under {self.session.workdir} has been written yet."
-      )
-    return "\n".join(lines)
+    return report
 
   async def check(self) -> bool:
     """Has an independent checker review the deliverables before finishing.
@@ -1295,25 +1421,33 @@ class Agent:
       await self.session.log("check: skipped, too little time left")
       return False
     self.check_rounds += 1
-    issues = await self.checker_verdict()
+    report, turns, forced = await self.checker_report()
+    issues = None if report is None else self.verdict(report)
+    # e005: the checker's confirmed and unverified points and its turns, for
+    # the log
+    detail = self.check_detail(report, turns, forced) if self.secure else ""
     if issues is None:
-      await self.session.log("check: no verdict, the summary stands")
+      await self.session.log(f"check: no verdict, the summary stands{detail}")
       return False
     if not issues:
-      await self.session.log(f"check {self.check_rounds}: PASS")
+      await self.session.log(f"check {self.check_rounds}: PASS{detail}")
       return False
-    await self.session.log(f"check {self.check_rounds}: FAIL {issues[:300]}")
+    await self.session.log(
+        f"check {self.check_rounds}: FAIL{detail} {issues[:300]}"
+    )
+    request = SECURE_FIX_REQUEST if self.secure else FIX_REQUEST
     self.messages.append(
-        {"role": "user", "content": FIX_REQUEST.format(issues=issues)}
+        {"role": "user", "content": request.format(issues=issues)}
     )
     return True
 
-  async def checker_verdict(self) -> str | None:
+  async def checker_report(self) -> tuple[str | None, int, bool]:
     """Runs the checker in a fresh conversation with read-only tools.
 
     Returns:
-      `""` for a pass, the problems found for a fail, or `None` without a
-      verdict (no time, the model failing, or no verdict line).
+      The checker's final answer, or `None` without one (no time, or the model
+      failing); the turns it took; whether it ran out of turns, so that its
+      verdict was asked for.
     """
     checker = Agent(self.session)
     readers = ("bash", "read_file")
@@ -1329,7 +1463,9 @@ class Agent:
     checker.messages = [
         {
             "role": "system",
-            "content": CHECKER.format(workdir=self.session.workdir),
+            "content": (SECURE_CHECKER if self.secure else CHECKER).format(
+                workdir=self.session.workdir, steps=CHECK_STEPS
+            ),
         },
         {
             "role": "user",
@@ -1343,7 +1479,7 @@ class Agent:
     for step in range(CHECK_STEPS + 1):
       left = self.session.time_left()
       if left is not None and left < checker.finish_margin:
-        return None
+        return None, step, False
       if step == CHECK_STEPS:  # out of steps: ask for the verdict
         checker.messages.append(
             {"role": "user", "content": "Stop checking and give your verdict."}
@@ -1354,11 +1490,11 @@ class Agent:
         )
       except (CutOff, OutOfTime, openai.OpenAIError) as exc:
         await self.session.log(f"check: model call failed ({str(exc)[:200]})")
-        return None
+        return None, step, False
       if reply.text or reply.calls:
         checker.messages.append(reply.message())
       if not reply.calls:
-        return self.verdict(visible(reply.text))
+        return visible(reply.text), step + 1, step == CHECK_STEPS
       for call in reply.calls.values():
         args = parse_arguments(call)
         if call["name"] not in readers:
@@ -1372,7 +1508,7 @@ class Agent:
         checker.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
-    return None
+    return None, CHECK_STEPS + 1, True  # it called tools even when asked not to
 
   @staticmethod
   def verdict(text: str) -> str | None:
@@ -1384,6 +1520,26 @@ class Agent:
       return ""
     return text[found[-1].end():].strip() or text[: found[-1].start()].strip()
 
+  @staticmethod
+  def check_detail(report: str | None, turns: int, forced: bool) -> str:
+    """For the log: the points after the verdict marked CONFIRMED or UNVERIFIED,
+    the checker's turns, and whether it ran out of them."""
+    parts = []
+    if report:
+      found = list(VERDICT_RE.finditer(report))
+      tail = report[found[-1].end():] if found else report
+      marks = [m.group(1) for m in POINT_RE.finditer(tail)]
+      if marks:
+        parts.append(
+            f"{marks.count('CONFIRMED')} confirmed,"
+            f" {marks.count('UNVERIFIED')} unverified"
+        )
+    parts.append(
+        f"{turns} turn{'' if turns == 1 else 's'}"
+        + (", verdict forced" if forced else "")
+    )
+    return f" ({'; '.join(parts)})"
+
   async def record_constraints(self, constraints: list[Any]) -> str:
     """Keeps the model's constraint register (the record_constraints tool)."""
     if not isinstance(constraints, list):
@@ -1394,14 +1550,21 @@ class Agent:
         item = {"kind": "hard", "text": item}
       if not isinstance(item, dict) or not str(item.get("text", "")).strip():
         continue
-      register.append({
-          key: str(item.get(key, "")).strip()
-          for key in ("kind", "text", "source", "check", "path")
+      register.append({  # a value of 0 is kept, a null is not
+          key: "" if item.get(key) is None else str(item[key]).strip()
+          for key in REGISTER_FIELDS
       })
     self.register = register
     hard = sum(1 for c in register if c["kind"] in ("hard", ""))
+    inputs = [c for c in register if c["kind"] == "input"]
+    baselines = [c for c in register if c["kind"] == "baseline"]
     await self.session.log(
         f"register: {len(register)} entries, {hard} hard constraints"
+        + (
+            f", {len(inputs)} inputs, baseline {'yes' if baselines else 'no'}"
+            if self.secure
+            else ""
+        )
     )
     files = sum(1 for c in register if c["kind"] == "deliverable" and c["path"])
     checks = []
@@ -1413,18 +1576,80 @@ class Agent:
       checks.append(
           f"{files} deliverable paths: write a first version of each early."
       )
+    if self.secure:
+      unsourced = sum(1 for c in inputs if not c["source"])
+      if unsourced:
+        checks.append(
+            f"{unsourced} of the inputs have no source: add the file and"
+            " clause."
+        )
+      if baselines:
+        checks.append(await self.baseline_note(baselines[-1]))
+      elif not self.baseline_nudged:
+        self.baseline_nudged = True
+        checks.append(
+            "No baseline yet: if the task asks for a design or a selection,"
+            " make a simple, conservative one that meets every hard"
+            " constraint and record it (kind baseline) before you optimise."
+        )
+    counts = f"{hard} hard constraints" + (
+        f", {len(inputs)} inputs" if self.secure else ""
+    )
     return (
-        f"Recorded {len(register)} entries ({hard} hard constraints). "
-        + " ".join(checks)
+        f"Recorded {len(register)} entries ({counts}). " + " ".join(checks)
     ).strip()
+
+  async def baseline_note(self, baseline: dict[str, str]) -> str:
+    """The reply about a recorded baseline (e005).
+
+    Its copy, the version to restore if an improvement breaks a hard
+    constraint, is checked like a deliverable (no model call).
+
+    Args:
+      baseline: The register entry of kind baseline.
+
+    Returns:
+      A sentence for the record_constraints reply.
+    """
+    value = " ".join(v for v in (baseline["value"], baseline["unit"]) if v)
+    head = f"Baseline recorded{f' ({value})' if value else ''}"
+    improve = "improve on it while every hard constraint still holds."
+    paths = [
+        self.path(p.strip())
+        for p in re.split(r"[,;]", baseline["path"])
+        if p.strip()
+    ]
+    if not paths:
+      return (
+          f"{head}, without the path of its copy: keep a copy of its files"
+          " outside the deliverables (for example under /tmp) and record"
+          f" where. Then {improve}"
+      )
+    report = await self.file_check(paths)
+    problems = [
+        f"{c['path']}: {c['problem']}"
+        for c in (report or {}).get("checked", [])
+        if c.get("problem")
+    ]
+    if problems:
+      await self.session.log(f"register: baseline copy {problems}"[:300])
+      return (
+          f"{head}, but its copy is not usable ({'; '.join(problems)}):"
+          f" copy the baseline's files there. Then {improve}"
+      )
+    return f"{head}: {improve[0].upper()}{improve[1:]}"
 
   def register_text(self) -> str:
     """The register as a numbered list."""
     lines = []
     for n, c in enumerate(self.register, 1):
       line = f"{n}. [{c['kind'] or 'hard'}] {c['text']}"
+      if c.get("value"):
+        line += f": {c['value']}" + (f" {c['unit']}" if c.get("unit") else "")
       if c.get("source"):
         line += f" (source: {c['source']})"
+      if c.get("revision"):
+        line += f" (revision: {c['revision']})"
       if c.get("check"):
         line += f"; check: {c['check']}"
       if c.get("path"):

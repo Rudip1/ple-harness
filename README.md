@@ -45,6 +45,21 @@ no answer). The starter counted such turns as empty, and two in a row ended the 
 `reasoning_effort` one level down (`max`, `high`, `medium`, `low`; `xhigh` is skipped because not every endpoint
 takes it) and tells the model to take one concrete step; after four in a row the empty-turn rule applies again.
 
+**Secure G** (`SECURE_G: "1"`, with the constraint register; off when unset). G, the grader's factor that is 1 only
+when every hard constraint holds, multiplies the whole optimisation share of a task's score, so the register
+grows two kinds. Inputs: each load, dimension, rating or price the design rests on, with its value, unit, source and
+document revision (project folders carry superseded revisions and documents that disagree). A baseline: for a design
+or selection task, a deliberately simple, conservative design that meets every hard constraint with a clear margin,
+written to the deliverables and copied before any optimisation: the floor to fall back to and the reference an
+optimised design must beat. The harness checks that the copy exists and opens, as it checks deliverables (no model
+call). The checker gets a turn budget and a fixed order: the deliverables (present, readable, consistent with each
+other), the governing inputs against their sources, then, with half of its turns, the two or three governing margins
+recomputed by a route of its own (closed form, bound, estimate, units) rather than by rerunning the engineer's
+scripts, which would repeat their mistakes. A problem is CONFIRMED, and the verdict FAIL, only when shown against the
+deliverable beyond the uncertainty of the checker's method; an input counts as wrong only with both sources cited.
+Anything else is UNVERIFIED, and the agent changes the design for such a point only if it confirms it itself. The
+checker's read-only rule is advisory: it has no tool that writes, but its bash is not sandboxed.
+
 **Long silent reasoning.** A model at its highest effort can reason for many minutes without sending a byte (about 19
 for Claude Opus 5.5 on a design task). The starter's 15-minute client timeout re-sent such a request, throwing the
 reasoning away; model calls now wait up to 29 minutes, just under the egress proxy's 30-minute cut of silent
