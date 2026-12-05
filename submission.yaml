@@ -42,3 +42,6 @@ env:
   # REASONING_EFFORT is the starting level for the models whose highest is max (Claude, GLM, GPT-6, DeepSeek-V4).
   REASONING_EFFORT: "high"
   EFFORT_RECOVER: "1"
+  # Anytime versions: the deliverables saved as numbered versions; the graded files are always the last good one;
+  # a finish phase so the final check has time (experiment e009; needs the deliverable check).
+  ANYTIME_VERSIONS: "1"

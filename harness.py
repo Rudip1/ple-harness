@@ -124,6 +124,25 @@ G_FIRST = os.environ.get("G_FIRST", "") == "1"
 EARLY_CHECK_SHARE = 0.5  # without a baseline, the mid-task check waits for this share of the time
 EARLY_CHECK_POLL_SEC = 180  # how often, at most, a model-free look at the deliverables decides it
 EARLY_CHECK_FIX_SEC = 900  # time it leaves for fixing, beyond what the final check needs
+# Anytime versions (ANYTIME_VERSIONS=1, with DELIVERABLE_CHECK=1). The graded
+# files must always be one complete design: a change cut off by the deadline,
+# or one the checker confirms broken, must not replace the last good one. The
+# model saves its deliverables as numbered versions (save_version) whenever a
+# better design is complete and checked; a checker PASS saves one too. Before
+# the summary is accepted, and when time is up, deliverables that are not the
+# last good version (saved, and failed by no check) are put back to it. A model
+# that answers with much time left is asked once to keep improving. In the last
+# part of the time (FINALIZE_SHARE, and at least what the final check needs
+# plus WRAP_UP_SEC) it is told to stop optimising and finish; a little before
+# the final check would no longer fit, the harness asks for the summary itself.
+ANYTIME_VERSIONS = os.environ.get("ANYTIME_VERSIONS", "") == "1"
+VERSIONS_DIR = "/tmp/ple-versions"  # in the task container, outside the deliverables
+MAX_VERSION_BYTES = 200 * 2**20  # deliverables larger than this are not copied
+FINALIZE_SHARE = 0.2
+WRAP_UP_SEC = 900  # to save or put back and to summarise, before the final check (at most 5 % of the task)
+FINISH_PHASE_MIN_TASK_SEC = 3600  # shorter tasks keep their versions but get no finish phase
+FORCE_MARGIN_SEC = 120  # the summary is asked for this long before the final check no longer fits
+IMPROVE_MIN_SEC = 1800  # an early answer gets "keep improving" with this much time before the finish phase
 # the label of each point the checker lists (the first on a line), counted for
 # the log
 POINT_RE = re.compile(r"^.*?\b(CONFIRMED|UNVERIFIED)\b", re.M)
@@ -188,6 +207,103 @@ for top, dirs, files in os.walk(args["root"]):
         except OSError:
             pass
 print(json.dumps({"checked": [{"path": p, "problem": problem(p)} for p in args["paths"]], "changed": changed}))
+"""
+# Runs in the task container with its python3 (standard library only), for the
+# saved versions (e009). Input: JSON {mode: save | restore | fingerprint, paths,
+# archive, max_bytes}. Output: one JSON line with the deliverables' fingerprint
+# (names and contents), and an error when a copy was refused. It refuses the
+# root, relative, repeated or nested paths. A restore unpacks into a staging
+# folder, moves the files in place aside, moves the version in, and deletes
+# the old files only then: on any error the files in place come back.
+VERSION_SCRIPT = r"""
+import hashlib, json, os, shutil, sys, tarfile
+args = json.loads(sys.argv[1])
+paths, mode, archive = args["paths"], args["mode"], args.get("archive", "")
+norm = [os.path.normpath(p) for p in paths]
+if (any(p == "/" or not p.startswith("/") for p in norm) or len(set(norm)) != len(norm)
+        or any(b.startswith(a + "/") for a in norm for b in norm)):
+    sys.exit("unsafe deliverable paths: %s" % paths)
+
+def files(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        for root, dirs, names in os.walk(path):
+            dirs.sort()
+            for name in sorted(names):
+                yield os.path.join(root, name)
+    elif os.path.lexists(path):
+        yield path
+
+def fingerprint():
+    digest = hashlib.sha256()
+    for path in paths:
+        digest.update(("%s:%s\0" % (path, os.path.lexists(path))).encode())
+        for name in files(path):
+            digest.update(name.encode() + b"\0")
+            if os.path.islink(name):
+                digest.update(os.readlink(name).encode())
+                continue
+            with open(name, "rb") as handle:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(block)
+    return digest.hexdigest()
+
+def unpack(tar, where):
+    try:
+        tar.extractall(where, filter="data")
+    except TypeError:  # a Python without extraction filters
+        tar.extractall(where)
+
+def remove(path):
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.remove(path)
+
+out = {}
+if mode == "save":
+    size = sum(os.path.getsize(n) for p in paths for n in files(p) if not os.path.islink(n))
+    if size > args["max_bytes"]:
+        out["error"] = "the deliverables hold %d MB, too much to copy" % (size >> 20)
+    else:
+        os.makedirs(os.path.dirname(archive), exist_ok=True)
+        with tarfile.open(archive, "w") as tar:
+            for path in paths:
+                if os.path.lexists(path):
+                    tar.add(path, arcname=path.lstrip("/"))
+        for old in args.get("prune", []):  # copies of versions that can no longer be put back
+            if os.path.exists(old):
+                os.remove(old)
+elif mode == "restore":
+    stage = archive + ".stage"
+    shutil.rmtree(stage, ignore_errors=True)
+    with tarfile.open(archive) as tar:
+        unpack(tar, stage)
+    aside, placed = [], []
+    try:  # the files in place go aside first, and come back if anything fails
+        for path in paths:
+            if os.path.lexists(path):
+                old = path + ".ple-old"
+                remove(old)
+                os.rename(path, old)
+                aside.append((path, old))
+        for path in paths:
+            staged = os.path.join(stage, path.lstrip("/"))
+            if os.path.lexists(staged):
+                os.makedirs(os.path.dirname(path) or "/", exist_ok=True)
+                shutil.move(staged, path)
+                placed.append(path)
+    except BaseException:
+        for path in placed:
+            remove(path)
+        for path, old in aside:
+            if not os.path.lexists(path):
+                os.rename(old, path)
+        raise
+    for path, old in aside:
+        remove(old)
+    shutil.rmtree(stage, ignore_errors=True)
+out["fingerprint"] = fingerprint()
+print(json.dumps(out))
 """
 # How long a model call may go without a byte before it is retried. A model
 # at its highest effort can reason silently for many minutes (seen: about 19
@@ -379,6 +495,47 @@ into each UNVERIFIED point yourself, and change the design only if you confirm i
 EARLY_PASS_NOTE = """[An independent check of your current deliverables confirmed no problem.{points}
 Keep every hard constraint holding in every case while you improve the design.]"""
 
+ANYTIME_RULES = """
+- Work in versions. As soon as your deliverables form a complete design that meets every hard constraint in every \
+case, save them with save_version: version 1. Then improve: whenever a better design is complete and your check \
+shows every hard constraint met in every case, write it to the deliverables and save it as the next version. Save \
+only versions that beat the last one.
+- The graded files are always a saved version: if time runs out in the middle of a change, or a check confirms a \
+broken hard constraint in the current design, the harness puts back your last good saved version. You can put one \
+back yourself with restore_version.
+"""
+
+ANYTIME_FINISH_RULE = """
+- Use the time to improve, not to stop early; in the last part of the time the harness tells you to stop optimising \
+and finish, so that the final check has time."""
+
+UNSAVED_REQUEST = """Your deliverables have changes after your last saved version (version {n}{objective}). If \
+they are complete and your check shows every hard constraint met in every case, save them with save_version; \
+otherwise put version {n} back with restore_version. Then answer with your summary."""
+
+PUT_BACK_STATE = "Your deliverables were put back to version {n}{objective}: the later changes {why}. "
+
+PUT_BACK_NOTE = PUT_BACK_STATE + "Answer with your summary of version {n}."
+
+IMPROVE_REQUEST = """About {minutes} minutes are left before the finish phase, and your best saved version is \
+version {n}{objective}. If a better design is possible (the objective improved while every hard constraint still \
+holds in every case), keep optimising and save each better complete version with save_version. If you are sure it \
+cannot be improved, say why and answer with your summary again."""
+
+FINALIZE_NOTE = """[About {minutes} minutes are left: time to finish. Stop optimising. Make sure your deliverables \
+are your best complete version that meets every hard constraint in every case: save it with save_version if it is \
+not saved yet, or put back your last saved version with restore_version if your current change is unfinished. Then \
+answer with your summary; an independent check follows. Saved versions: {versions}.]"""
+
+FORCE_NOTE = """[Time to finish now: the final check needs the rest of the time. {state}Answer now with your \
+summary of the deliverables as they are.]"""
+
+SAVE_HINT = " Once the fixed design is complete and your check passes, save it with save_version."
+
+# put at the head of the final message when a version went back with no time left for a new summary
+CLOSING_NOTE = "[Note: the deliverables are saved version {n}{objective}; the later changes {why}, so they were \
+not kept.]\n\n"
+
 REPAIR_REQUEST = """These deliverables are missing or do not open:
 
 {problems}
@@ -551,6 +708,41 @@ TOOLS = [
         replace_all={"type": "boolean"},
     ),
 ]
+# e009: the saved versions of the deliverables
+SAVE_VERSION_TOOL = tool(
+    "save_version",
+    "Save your deliverables as they are now as the next version: a complete"
+    " design that meets every hard constraint in every case by your own check."
+    " The graded files are always a saved version: deliverables that differ"
+    " from your last good saved version at the end are put back to it.",
+    ["note"],
+    note={
+        "type": "string",
+        "description": (
+            "What this version is, and how you checked every hard constraint."
+        ),
+    },
+    objective={
+        "type": "string",
+        "description": (
+            "The objective's value for this version, with its unit (or n/a)."
+        ),
+    },
+)
+RESTORE_VERSION_TOOL = tool(
+    "restore_version",
+    "Put a saved version of your deliverables back in place (the last good one"
+    " when no number is given).",
+    [],
+    version={"type": "integer", "description": "The version's number."},
+)
+
+
+def objective_text(version: dict[str, Any]) -> str:
+  """` (objective <value>)` for a version that has one, else `""`."""
+  return f" (objective {version['objective']})" if version.get("objective") else ""
+
+
 def register_tool(secure: bool) -> dict[str, Any]:
   """The record_constraints tool; `secure` adds inputs and a baseline (e005)."""
 
@@ -1205,6 +1397,20 @@ class Agent:
     self.secure = CONSTRAINT_REGISTER and SECURE_G  # e005, inside e002
     if CONSTRAINT_REGISTER or DELIVERABLE_CHECK:
       self.tools.append(register_tool(self.secure))
+    # e009: the saved versions of the deliverables, and the finish phase
+    self.anytime = ANYTIME_VERSIONS and DELIVERABLE_CHECK
+    if self.anytime:
+      self.tools += [SAVE_VERSION_TOOL, RESTORE_VERSION_TOOL]
+    self.versions: list[dict[str, Any]] = []
+    # the version the deliverables were last set to (saved, or put back)
+    self.base: dict[str, Any] | None = None
+    self.finalized = False  # the finish phase's note was given
+    self.forced = False  # the harness asked for the summary itself
+    self.unsaved_asked = False
+    self.improve_asked = False
+    self.closing_note = ""  # for the final message, when a version went back at the very end
+    self.check_seconds = 0.0  # the longest check so far, to size the finish phase
+    self.longest_turn = 0.0  # the longest model call plus its tools, to time the forced summary
     self.register: list[dict[str, str]] = []  # from record_constraints
     self.baseline_nudged = False  # "No baseline yet" was said
     self.formulate_nudged = False  # e006: "Objective recorded: formulate" said
@@ -1252,7 +1458,14 @@ class Agent:
                 )
                 + (DELIVERABLE_RULES if DELIVERABLE_CHECK else "")
                 + (FORMULATE_RULES if FORMULATE_SOLVE else "")
-                + (G_FIRST_RULES if self.g_first else ""),
+                + (G_FIRST_RULES if self.g_first else "")
+                + (ANYTIME_RULES if self.anytime else "")
+                + (
+                    ANYTIME_FINISH_RULE
+                    if self.anytime
+                    and (self.total_time or 0) >= FINISH_PHASE_MIN_TASK_SEC
+                    else ""
+                ),
             ),
         },
         {"role": "user", "content": self.session.instruction},
@@ -1263,8 +1476,12 @@ class Agent:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
+      # e009: a little before the final check would no longer fit, the harness
+      # asks for the summary itself
+      choice = "none" if self.anytime and await self.force_due(left) else "auto"
+      turn_started = time.monotonic()
       try:
-        reply = await self.complete(head=head)
+        reply = await self.complete(head=head, tool_choice=choice)
       except OutOfTime:
         return await self.finish(
             "Time is almost up, and the model is not answering."
@@ -1287,6 +1504,7 @@ class Agent:
       text = visible(head + reply.text)
       if text:
         self.session.final_message = text
+        self.closing_note = ""  # e009: a summary written after a put-back
       if visible(reply.text) or reply.calls:
         self.overflows = 0
         self.normal_turns += 1
@@ -1333,7 +1551,9 @@ class Agent:
           if visible(reply.text) and await self.before_finishing():
             nudges, head = 0, ""  # a check found problems: fix them
             continue
-          return text or self.session.final_message
+          if self.anytime and not visible(reply.text):
+            await self.settle()  # e009: ended by empty turns
+          return (self.closing_note + text) if text else self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
             "role": "user",
@@ -1358,6 +1578,9 @@ class Agent:
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      self.longest_turn = max(
+          self.longest_turn, time.monotonic() - turn_started
+      )
       left = self.session.time_left()
       if left is not None:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
@@ -1377,6 +1600,8 @@ class Agent:
           )
       if self.g_first and await self.early_check_due(left):
         await self.early_check()
+      if self.anytime and not self.finalized:
+        await self.finish_phase()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1389,6 +1614,9 @@ class Agent:
     Returns:
       The final summary text, falling back to `self.session.final_message`.
     """
+    put_back = await self.settle() if self.anytime else None
+    if put_back:  # e009: the summary is of the version in place
+      why += " " + PUT_BACK_NOTE.format(**put_back)
     self.messages.append({
         "role": "user",
         "content": (
@@ -1420,7 +1648,427 @@ class Agent:
     """
     if DELIVERABLE_CHECK and await self.repair_deliverables():
       return True
+    if self.anytime and await self.versions_before_finishing():
+      return True
     return CONSTRAINT_REGISTER and await self.check()
+
+  # e009: the saved versions of the deliverables, and the finish phase
+
+  def deliverable_paths(self) -> list[str]:
+    """The recorded deliverables' container paths for the versions: normalised,
+    sorted, each once, none inside another (the folder's copy covers it), and
+    never the root, the working directory or a folder above it, nor a path
+    that holds the versions' own copies."""
+    workdir = posixpath.normpath(self.session.workdir)
+    found = set()
+    for c in self.register:
+      if c.get("kind") != "deliverable" or not c.get("path"):
+        continue
+      path = posixpath.normpath(self.path(str(c["path"])))
+      if (
+          path == "/"
+          or path == workdir
+          or workdir.startswith(path + "/")
+          or path == VERSIONS_DIR
+          or path.startswith(VERSIONS_DIR + "/")
+          or VERSIONS_DIR.startswith(path + "/")
+      ):
+        continue
+      found.add(path)
+    ordered = sorted(found)
+    return [
+        p for p in ordered if not any(p.startswith(q + "/") for q in ordered)
+    ]
+
+  def versions_text(self) -> str:
+    """The saved versions in one line, for the notes and compaction."""
+    marks = {"PASS": ", checked", "FAIL": ", failed the check", "": ""}
+    return ", ".join(
+        f"v{v['n']}{objective_text(v)}{marks[v['verdict']]}"
+        for v in self.versions
+    )
+
+  def good_version(self) -> dict[str, Any] | None:
+    """The last saved version that no check failed."""
+    return next(
+        (v for v in reversed(self.versions)
+         if v["verdict"] != "FAIL" and v["archive"]),
+        None,
+    )
+
+  def target(self) -> dict[str, Any] | None:
+    """The version the deliverables are to be: the one they were last set to
+    (the model may go back to an earlier one on purpose), unless a check
+    failed it; then the last good one."""
+    if self.base and self.base["verdict"] != "FAIL" and self.base["archive"]:
+      return self.base
+    return self.good_version()
+
+  async def versions_exec(
+      self,
+      mode: str,
+      paths: list[str],
+      archive: str = "",
+      prune: list[str] | None = None,
+  ) -> dict[str, Any] | None:
+    """Runs VERSION_SCRIPT in the task container (no model call).
+
+    Returns:
+      Its report (`fingerprint`, and `error` when a copy was refused), or
+      `None` when it could not run.
+    """
+    args = {
+        "mode": mode, "paths": paths, "archive": archive,
+        "max_bytes": MAX_VERSION_BYTES, "prune": prune or [],
+    }
+    command = (
+        f"python3 - {shlex.quote(json.dumps(args))} <<'PLE_VERSIONS'\n"
+        f"{VERSION_SCRIPT}\nPLE_VERSIONS"
+    )
+    try:
+      result = await self.session.exec(command, 120)
+      report = json.loads(result["output"].strip().splitlines()[-1])
+      if not isinstance(report, dict) or "fingerprint" not in report:
+        raise ValueError(f"no fingerprint in {str(report)[:100]}")
+      return report
+    except (taskbridge.TaskError, ValueError, IndexError, KeyError,
+            TypeError) as exc:
+      await self.session.log(f"versions: {mode} failed ({str(exc)[:200]})")
+      return None
+
+  async def fingerprint(self, paths: list[str]) -> str | None:
+    """The deliverables' fingerprint now, or `None` when it cannot be taken."""
+    report = await self.versions_exec("fingerprint", paths)
+    return report["fingerprint"] if report else None
+
+  async def keep_version(
+      self, paths: list[str], note: str, objective: str, verdict: str
+  ) -> dict[str, Any] | str:
+    """Copies the deliverables as the next version.
+
+    Returns:
+      The new version, or why none was kept.
+    """
+    archive = f"{VERSIONS_DIR}/v{len(self.versions) + 1}.tar"
+    # the disk: besides the new copy, keep only the last good and the last
+    # checked version's
+    keep = [self.good_version()] + [
+        next((v for v in reversed(self.versions)
+              if v["verdict"] == "PASS" and v["archive"]), None)
+    ]
+    prune = [
+        v for v in self.versions
+        if v["archive"] and not any(v is k for k in keep)
+    ]
+    report = await self.versions_exec(
+        "save", paths, archive, [v["archive"] for v in prune]
+    )
+    if report is None:
+      return "the copy could not be made"
+    if report.get("error"):
+      return str(report["error"])
+    for v in prune:
+      v["archive"] = ""
+    version = {
+        "n": len(self.versions) + 1, "paths": paths,
+        "fingerprint": report["fingerprint"], "archive": archive,
+        "objective": str(objective or "").strip()[:80],
+        "note": str(note or "").strip()[:200], "verdict": verdict,
+    }
+    self.versions.append(version)
+    self.base = version
+    await self.session.log(
+        f"versions: v{version['n']} saved{objective_text(version)}"
+        + (" (checked)" if verdict == "PASS" else "")
+    )
+    return version
+
+  async def save_version(
+      self, note: str = "", objective: str = "", **_: Any
+  ) -> str:
+    """The save_version tool: the deliverables become the next version."""
+    paths = self.deliverable_paths()
+    if not paths:
+      return (
+          "Not saved: no deliverable is recorded yet. Record each with"
+          " record_constraints (kind deliverable, with its path): a version is"
+          " a copy of them."
+      )
+    problems = await self.deliverable_problems()
+    if problems is None:
+      return "Not saved: the deliverables could not be checked."
+    if problems:
+      return (
+          "Not saved: a version must be complete, and these deliverables are"
+          f" not:\n{problems}"
+      )
+    if self.versions:
+      current = await self.fingerprint(paths)
+      same = next(
+          (v for v in reversed(self.versions)
+           if v["paths"] == paths and v["fingerprint"] == current),
+          None,
+      )
+      if same:
+        self.base = same
+        return (
+            f"Already saved: your deliverables are version {same['n']}"
+            f"{objective_text(same)}."
+        )
+    version = await self.keep_version(paths, note, objective, "")
+    if isinstance(version, str):
+      return f"Not saved: {version}."
+    return (
+        f"Version {version['n']} saved{objective_text(version)}. The graded"
+        " files are always a saved version: deliverables that differ from your"
+        " last good saved version at the end are put back to it. Save each"
+        " further improvement once it is complete and checked. Saved versions:"
+        f" {self.versions_text()}."
+    )
+
+  async def restore_version(self, version: Any = None, **_: Any) -> str:
+    """The restore_version tool: puts a saved version back in place."""
+    if not self.versions:
+      return "There is no saved version yet."
+    if version in (None, ""):
+      target = self.target() or self.versions[-1]
+    else:
+      try:
+        number = int(version)
+      except (TypeError, ValueError):
+        return f"error: version must be a number, not {version!r}"
+      target = next((v for v in self.versions if v["n"] == number), None)
+      if target is None:
+        return f"There is no version {number}. Saved: {self.versions_text()}."
+      if not target["archive"]:
+        return (
+            f"Version {number}'s copy was deleted to keep the disk free (only"
+            " the newest, the last good and the last checked versions are"
+            f" kept). Saved: {self.versions_text()}."
+        )
+    if not await self.put_back(target):
+      return "error: the version could not be put back"
+    return (
+        f"Version {target['n']}{objective_text(target)} is back in place."
+        f" Saved versions: {self.versions_text()}."
+    )
+
+  async def put_back(self, version: dict[str, Any]) -> bool:
+    """Puts `version` back in place of the deliverables."""
+    report = await self.versions_exec(
+        "restore", version["paths"], version["archive"]
+    )
+    if not report or report["fingerprint"] != version["fingerprint"]:
+      await self.session.log(f"versions: v{version['n']} could not be put back")
+      return False
+    self.base = version
+    await self.session.log(f"versions: v{version['n']} put back")
+    return True
+
+  async def note_verdict(self, passed: bool) -> None:
+    """Marks the saved version a check just reviewed with its verdict; a PASS
+    on deliverables not saved yet saves them as a checked version."""
+    if not self.anytime:
+      return
+    paths = self.deliverable_paths()
+    current = await self.fingerprint(paths) if paths else None
+    if current is None:
+      return
+    match = next(
+        (v for v in reversed(self.versions)
+         if v["paths"] == paths and v["fingerprint"] == current),
+        None,
+    )
+    if match:
+      match["verdict"] = "PASS" if passed else "FAIL"
+      self.base = match
+      await self.session.log(
+          f"versions: v{match['n']} {'passed' if passed else 'failed'} the check"
+      )
+    elif passed and await self.deliverable_problems() == "":
+      await self.keep_version(
+          paths, "passed the independent check", "", "PASS"
+      )
+
+  async def settle(self) -> dict[str, str] | None:
+    """Puts the target version back if the deliverables are not it (later
+    changes that were not saved, or a version a check failed).
+
+    Returns:
+      What the notes say about it (`n`, `objective`, `why`), or `None` when
+      nothing was put back.
+    """
+    good = self.target()
+    if good is None:
+      return None
+    current = await self.fingerprint(good["paths"])
+    if current is None or current == good["fingerprint"]:
+      return None
+    failed = any(
+        v["verdict"] == "FAIL" and v["paths"] == good["paths"]
+        and v["fingerprint"] == current
+        for v in self.versions
+    )
+    if not await self.put_back(good):
+      return None
+    put_back = {
+        "n": str(good["n"]), "objective": objective_text(good),
+        "why": "failed the independent check" if failed else "were not saved",
+    }
+    # until the model summarises the version in place, the final message says
+    # which one it is (it is sent as it stands if the task ends first)
+    self.closing_note = CLOSING_NOTE.format(**put_back)
+    earlier = re.sub(
+        r"^\[Note: the deliverables are saved version .*?\]\n\n", "",
+        self.session.final_message, flags=re.S,
+    )
+    self.session.final_message = self.closing_note + earlier
+    return put_back
+
+  async def versions_before_finishing(self) -> bool:
+    """At the finish gate: changes after the last saved version are to be
+    saved or put back (asked once); still unsaved, or failed by a check, the
+    last good version goes back and the model summarises it; and an answer
+    with much time left before the finish phase gets one "keep improving".
+
+    Returns:
+      `True` if the model has something to do first.
+    """
+    if not self.versions:
+      return False
+    left = self.session.time_left()
+    if left is not None and left < self.finish_margin + REPAIR_MIN_SEC:
+      await self.settle()  # no time to ask: the version goes back all the same
+      return False
+    last = self.base or self.versions[-1]
+    if not self.unsaved_asked and await self.unsaved(last):
+      self.unsaved_asked = True
+      await self.session.log(
+          f"versions: changes after v{last['n']}: asked to save or put back"
+      )
+      self.messages.append({
+          "role": "user",
+          "content": UNSAVED_REQUEST.format(
+              n=last["n"], objective=objective_text(last)
+          ),
+      })
+      return True
+    put_back = await self.settle()
+    if put_back:
+      self.messages.append(
+          {"role": "user", "content": PUT_BACK_NOTE.format(**put_back)}
+      )
+      return True
+    good = self.target()
+    if (
+        not self.improve_asked
+        and good
+        and left is not None
+        and self.total_time
+        and any(c.get("kind") == "objective" for c in self.register)
+        and left - self.finalize_at() > IMPROVE_MIN_SEC
+    ):
+      self.improve_asked = True
+      minutes = int((left - self.finalize_at()) // 60)
+      await self.session.log(
+          f"versions: an answer {minutes} minutes before the finish phase:"
+          " asked to keep improving"
+      )
+      self.messages.append({
+          "role": "user",
+          "content": IMPROVE_REQUEST.format(
+              minutes=minutes, n=good["n"], objective=objective_text(good)
+          ),
+      })
+      return True
+    return False
+
+  async def unsaved(self, last: dict[str, Any]) -> bool:
+    """Whether the deliverables differ from `last`, the version they were last
+    set to (other paths, or other contents)."""
+    if self.deliverable_paths() != last["paths"]:
+      return True
+    current = await self.fingerprint(last["paths"])
+    return current is not None and current != last["fingerprint"]
+
+  def check_need(self) -> float:
+    """The time the final check needs left to start: CHECK_SHARE of the task,
+    CHECK_MIN_SEC, or the longest check so far plus the time to fix."""
+    if not CONSTRAINT_REGISTER:
+      return 0.0
+    return max(
+        CHECK_SHARE * (self.total_time or 0),
+        CHECK_MIN_SEC,
+        self.check_seconds + FIX_RESERVE_SEC,
+    )
+
+  def finalize_at(self) -> float:
+    """The time left at which the finish phase starts: a share of the task,
+    and at least a wrap-up before the forced summary."""
+    total = self.total_time or 0
+    return max(
+        FINALIZE_SHARE * total,
+        self.force_at() + min(WRAP_UP_SEC, 0.05 * total),
+    )
+
+  def force_at(self) -> float:
+    """The time left at which the harness asks for the summary itself: what
+    the final check needs, plus the longest turn so far (the request is made
+    only between turns)."""
+    return self.check_need() + max(FORCE_MARGIN_SEC, self.longest_turn)
+
+  async def finish_phase(self) -> None:
+    """Once the time left falls to finalize_at(), tells the model to stop
+    optimising and finish (in the last tool result)."""
+    left = self.session.time_left()
+    if (
+        left is None
+        or (self.total_time or 0) < FINISH_PHASE_MIN_TASK_SEC
+        or left >= self.finalize_at()
+    ):
+      return
+    self.finalized = True
+    await self.session.log(
+        f"versions: finish phase, {int(left // 60)} minutes left"
+    )
+    self.messages[-1]["content"] += "\n" + FINALIZE_NOTE.format(
+        minutes=int(left // 60), versions=self.versions_text() or "none yet"
+    )
+
+  async def force_due(self, left: float | None) -> bool:
+    """Whether the harness asks for the summary itself now: once, after the
+    finish phase's note and before the final check has run, when the time left
+    falls to force_at(). The target version goes back first."""
+    if (
+        self.forced
+        or not self.finalized
+        or self.check_rounds
+        or left is None
+        or left >= self.force_at()
+    ):
+      return False
+    self.forced = True
+    put_back = await self.settle()
+    good = self.target()
+    if put_back:
+      state = PUT_BACK_STATE.format(**put_back)
+    elif good:
+      state = f"Your deliverables are version {good['n']}{objective_text(good)}. "
+    else:
+      state = ""
+    await self.session.log(
+        "versions: summary asked for (the final check needs the rest of the"
+        " time)"
+    )
+    note = FORCE_NOTE.format(state=state)
+    last = self.messages[-1]
+    if last.get("role") in ("tool", "user") and isinstance(
+        last.get("content"), str
+    ):
+      last["content"] += "\n" + note
+    else:
+      self.messages.append({"role": "user", "content": note})
+    return True
 
   async def repair_deliverables(self) -> bool:
     """Asks for a repair when a deliverable is missing or does not open."""
@@ -1535,9 +2183,11 @@ class Agent:
     what it confirms before optimising further. Its points go into the last
     tool result, with the time left after it."""
     self.early_checked = True
+    started = time.monotonic()
     report, turns, forced = await self.checker_report(
         EARLY_SUMMARY, margin=self.early_reserve()
     )
+    self.check_seconds = max(self.check_seconds, time.monotonic() - started)
     issues = None if report is None else self.verdict(report)
     detail = self.check_detail(report, turns, forced)
     if issues is None:
@@ -1545,9 +2195,13 @@ class Agent:
       return
     if issues:
       await self.session.log(f"early check: FAIL{detail} {issues[:300]}")
+      await self.note_verdict(False)
       note = EARLY_FIX_NOTE.format(issues=issues)
+      if self.anytime:
+        note = note[:-1] + SAVE_HINT + "]"
     else:
       await self.session.log(f"early check: PASS{detail}")
+      await self.note_verdict(True)
       after = report[list(VERDICT_RE.finditer(report))[-1].end():].strip()
       note = EARLY_PASS_NOTE.format(
           points=f" What it could not verify:\n{clip(after, 3000)}" if after else ""
@@ -1566,13 +2220,16 @@ class Agent:
     if self.check_rounds >= MAX_CHECK_ROUNDS:
       return False
     left = self.session.time_left()
-    if left is not None and left < max(
-        CHECK_SHARE * (self.total_time or 0), CHECK_MIN_SEC
-    ):
+    need = max(CHECK_SHARE * (self.total_time or 0), CHECK_MIN_SEC)
+    if self.forced:  # e009: the summary was asked for so that this check fits
+      need = min(need, CHECK_MIN_SEC + FIX_RESERVE_SEC)
+    if left is not None and left < need:
       await self.session.log("check: skipped, too little time left")
       return False
     self.check_rounds += 1
+    started = time.monotonic()
     report, turns, forced = await self.checker_report()
+    self.check_seconds = max(self.check_seconds, time.monotonic() - started)
     issues = None if report is None else self.verdict(report)
     # e005: the checker's confirmed and unverified points and its turns, for
     # the log
@@ -1582,14 +2239,19 @@ class Agent:
       return False
     if not issues:
       await self.session.log(f"check {self.check_rounds}: PASS{detail}")
+      await self.note_verdict(True)
       return False
     await self.session.log(
         f"check {self.check_rounds}: FAIL{detail} {issues[:300]}"
     )
+    await self.note_verdict(False)
+    self.unsaved_asked = False  # e009: the fix is to be saved, asked again
     request = SECURE_FIX_REQUEST if self.secure else FIX_REQUEST
-    self.messages.append(
-        {"role": "user", "content": request.format(issues=issues)}
-    )
+    self.messages.append({
+        "role": "user",
+        "content": request.format(issues=issues)
+        + (SAVE_HINT if self.anytime else ""),
+    })
     return True
 
   async def checker_report(
@@ -2466,6 +3128,8 @@ class Agent:
               if CONSTRAINT_REGISTER or DELIVERABLE_CHECK
               else None
           ),
+          "save_version": self.save_version if self.anytime else None,
+          "restore_version": self.restore_version if self.anytime else None,
       }.get(name)
       return (
           clip(await handler(**args))
@@ -2680,6 +3344,11 @@ class Agent:
       text += (
           "\n\nYour constraint register (kept by the harness):\n"
           + self.register_text()
+      )
+    if self.versions:
+      text += (
+          "\n\nYour saved versions (kept by the harness): "
+          + self.versions_text()
       )
     self.messages = (
         self.messages[:2]

@@ -90,6 +90,24 @@ model's reasoning often fills the output limit before it acts. After such an ove
 overflow, above); three normal turns later it steps one level back up, never above the starting level, so that a few
 hard steps do not leave all the later work at the lowest effort.
 
+**Anytime versions** (`ANYTIME_VERSIONS: "1"`, with the deliverable check; off when unset). The graded files must
+always be one complete design: a change cut off by the deadline, or one the checker confirms broken, must not replace
+the last good one. The model saves its deliverables as numbered versions (`save_version`) whenever a better design is
+complete and its own check passes, and can put one back (`restore_version`); a checker pass saves the deliverables
+as a checked version, and a checker fail marks the version it reviewed. A version is a copy of every recorded
+deliverable with a fingerprint of its files, kept in the task container outside the deliverables (only the newest,
+the last good and the last checked copies are kept). Deliverable paths are normalised, a path inside another recorded
+folder is covered by that folder's copy, and the root, the working directory and its parents are never versioned. A
+restore unpacks the copy into a staging folder, moves the files in place aside, moves the version in and only then
+deletes the old files, so a failed restore leaves the files as they were; a folder deliverable comes back exactly. At the finish gate, changes after the version the deliverables were last set to are to be saved or put back
+(asked once); if they are still unsaved, or a check failed that version, the harness puts back the version the model
+last chose (or the last good one) and asks for a summary of it, and when no time is left for that, a note at the head
+of the final message says which version the files are. An answer given with much time left in a task with an
+objective is asked once to keep improving. In tasks of an hour or more, a finish phase starts when the time left falls
+to a fifth of the task (and at least a short wrap-up before the forced summary): the model is told to stop optimising
+and finish; if it is still working when only the final check's need plus its longest turn so far is left, the harness
+asks for the summary itself, and the final check may then start with as little as its minimum. When time is up, the version goes back before the closing summary.
+
 **Long silent reasoning.** A model at its highest effort can reason for many minutes without sending a byte (about 19
 for Claude Opus 5.5 on a design task). The starter's 15-minute client timeout re-sent such a request, throwing the
 reasoning away; model calls now wait up to 29 minutes, just under the egress proxy's 30-minute cut of silent
