@@ -74,6 +74,16 @@ back to compare the numbers. The register's reply repeats the rule once, when an
 design and selection tasks only. The harness adds no engineering of its own: it sets the process, and the task
 container's Python is the engine.
 
+**G first** (`G_FIRST: "1"`, with the constraint register and the deliverable check; off when unset). A design that
+breaks one hard constraint in one case loses most of that case's score, however well it is optimised, and a check that
+comes only when the model has finished leaves little time to fix what it finds. So the independent checker also runs
+once in mid-task, on the first complete deliverables: as soon as the recorded deliverables exist and open (a look at
+the files without a model call, every three minutes at most) and a baseline is recorded or half the time has passed,
+while time is left for fixing and for the final check. Its points reach the model while it works: fix each confirmed
+problem before optimising further; a pass passes on what it could not verify. A checker verdict given without opening
+any file is asked for again, once. The model and the checker check every hard constraint in every case the task
+defines (each scenario, load case, circuit, zone, member), not only the governing one. The final check is unchanged.
+
 **Long silent reasoning.** A model at its highest effort can reason for many minutes without sending a byte (about 19
 for Claude Opus 5.5 on a design task). The starter's 15-minute client timeout re-sent such a request, throwing the
 reasoning away; model calls now wait up to 29 minutes, just under the egress proxy's 30-minute cut of silent

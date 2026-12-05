@@ -111,6 +111,19 @@ SECURE_G = os.environ.get("SECURE_G", "") == "1"
 # not every task container has scipy), validates the choice and generates the
 # deliverables from the results. The harness adds no engineering of its own.
 FORMULATE_SOLVE = os.environ.get("FORMULATE_SOLVE", "") == "1"
+# G first (G_FIRST=1, with CONSTRAINT_REGISTER=1 and DELIVERABLE_CHECK=1). A
+# design that breaks one hard constraint in one case loses most of that case's
+# score, however well it is optimised, and a check that comes only when the
+# model has finished leaves little time to fix what it finds. So the checker
+# also runs once in mid-task, on the first complete deliverables (once a
+# baseline is recorded, or half the time has passed), and the model fixes what
+# it confirms before optimising further; a verdict given without opening any
+# file is asked for again, once; and the model and the checker check every hard
+# constraint in every case the task defines, not only the governing one.
+G_FIRST = os.environ.get("G_FIRST", "") == "1"
+EARLY_CHECK_SHARE = 0.5  # without a baseline, the mid-task check waits for this share of the time
+EARLY_CHECK_POLL_SEC = 180  # how often, at most, a model-free look at the deliverables decides it
+EARLY_CHECK_FIX_SEC = 900  # time it leaves for fixing, beyond what the final check needs
 # the label of each point the checker lists (the first on a line), counted for
 # the log
 POINT_RE = re.compile(r"^.*?\b(CONFIRMED|UNVERIFIED)\b", re.M)
@@ -332,6 +345,32 @@ in the report. Note the next-best options and why they lost.
 - Generate the deliverables from the script's results by code, with no number typed by hand, then open them again \
 and compare their numbers with the results. In a report, state the assumptions, the input revisions used and what \
 you did not check."""
+
+G_FIRST_RULES = """
+- Check every hard constraint in every case the task defines (each scenario, load case, circuit, zone, member, \
+...), not only the governing one: a single case that breaks a limit loses most of that case's score, however good \
+the rest is. Keep a script that prints the margin of every hard constraint in every case, and rerun it before you \
+replace a deliverable.
+- Once your deliverables are complete (after your baseline, or by half the time), an independent checker reviews \
+them while you work: fix what it confirms before you optimise further."""
+
+G_FIRST_CHECK_NOTE = """
+
+Check the hard constraints in every case the task defines (each scenario, load case, circuit, zone, member, ...), \
+not only the governing one: a single case that breaks a limit loses most of that case's score."""
+
+INSPECT_FIRST = """You gave a verdict without opening anything. Open the deliverables and recompute the governing \
+hard constraints by your own route first, then give your verdict."""
+
+EARLY_SUMMARY = "(A check in mid-task: the engineer is still working. Check the deliverables as they are now.)"
+
+EARLY_FIX_NOTE = """[An independent check of your current deliverables found these problems:
+{issues}
+Fix each CONFIRMED problem now, before you optimise further: every hard constraint must hold in every case. Look \
+into each UNVERIFIED point yourself, and change the design only if you confirm it.]"""
+
+EARLY_PASS_NOTE = """[An independent check of your current deliverables confirmed no problem.{points}
+Keep every hard constraint holding in every case while you improve the design.]"""
 
 REPAIR_REQUEST = """These deliverables are missing or do not open:
 
@@ -1165,6 +1204,10 @@ class Agent:
     self.total_time: float | None = None  # the task's time at the start
     self.repair_rounds = 0
     self.reminded = False  # the early reminder about deliverables was given
+    # e007: the mid-task check (once) and when the deliverables were last looked at for it
+    self.g_first = G_FIRST and CONSTRAINT_REGISTER and DELIVERABLE_CHECK
+    self.early_checked = False
+    self.early_polled = 0.0
     self.started = time.time()
 
   async def run(self) -> str:
@@ -1200,7 +1243,8 @@ class Agent:
                     else REGISTER_RULES if CONSTRAINT_REGISTER else ""
                 )
                 + (DELIVERABLE_RULES if DELIVERABLE_CHECK else "")
-                + (FORMULATE_RULES if FORMULATE_SOLVE else ""),
+                + (FORMULATE_RULES if FORMULATE_SOLVE else "")
+                + (G_FIRST_RULES if self.g_first else ""),
             ),
         },
         {"role": "user", "content": self.session.instruction},
@@ -1316,6 +1360,8 @@ class Agent:
           self.messages[-1]["content"] += "\n" + EARLY_REMINDER.format(
               problems=problems
           )
+      if self.g_first and await self.early_check_due(left):
+        await self.early_check()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
@@ -1436,6 +1482,66 @@ class Agent:
       return None
     return report
 
+  async def early_check_due(self, left: float | None) -> bool:
+    """G first: whether the mid-task check is due now (it runs once).
+
+    Due when the recorded deliverables exist and open, and a baseline is
+    recorded or EARLY_CHECK_SHARE of the time has passed, while time is left
+    for it, for fixing what it finds and for the final check. The look at the
+    files costs no model call and runs at most every EARLY_CHECK_POLL_SEC.
+    """
+    if self.early_checked or left is None or not self.total_time:
+      return False
+    if left < self.early_reserve() + CHECK_MIN_SEC:
+      self.early_checked = True  # too late for it: the final check remains
+      return False
+    baseline = any(c.get("kind") == "baseline" for c in self.register)
+    if not baseline and left > (1 - EARLY_CHECK_SHARE) * self.total_time:
+      return False
+    if not any(
+        c.get("kind") == "deliverable" and c.get("path") for c in self.register
+    ):
+      return False
+    if time.time() - self.early_polled < EARLY_CHECK_POLL_SEC:
+      return False
+    self.early_polled = time.time()
+    return await self.deliverable_problems() == ""
+
+  def early_reserve(self) -> float:
+    """The time the mid-task check leaves: for the final check, and for fixing
+    what it finds. It starts only with CHECK_MIN_SEC more than this."""
+    return (
+        max(CHECK_SHARE * (self.total_time or 0), CHECK_MIN_SEC)
+        + EARLY_CHECK_FIX_SEC
+    )
+
+  async def early_check(self) -> None:
+    """G first: one independent check in mid-task, so that the model fixes
+    what it confirms before optimising further. Its points go into the last
+    tool result, with the time left after it."""
+    self.early_checked = True
+    report, turns, forced = await self.checker_report(
+        EARLY_SUMMARY, margin=self.early_reserve()
+    )
+    issues = None if report is None else self.verdict(report)
+    detail = self.check_detail(report, turns, forced)
+    if issues is None:
+      await self.session.log(f"early check: no verdict{detail}")
+      return
+    if issues:
+      await self.session.log(f"early check: FAIL{detail} {issues[:300]}")
+      note = EARLY_FIX_NOTE.format(issues=issues)
+    else:
+      await self.session.log(f"early check: PASS{detail}")
+      after = report[list(VERDICT_RE.finditer(report))[-1].end():].strip()
+      note = EARLY_PASS_NOTE.format(
+          points=f" What it could not verify:\n{clip(after, 3000)}" if after else ""
+      )
+    left = self.session.time_left()
+    if left is not None:  # the check took time: the note before it is stale
+      note += f"\n[{int(left // 60)} minutes left]"
+    self.messages[-1]["content"] += "\n" + note
+
   async def check(self) -> bool:
     """Has an independent checker review the deliverables before finishing.
 
@@ -1471,8 +1577,15 @@ class Agent:
     )
     return True
 
-  async def checker_report(self) -> tuple[str | None, int, bool]:
+  async def checker_report(
+      self, summary: str | None = None, margin: float = 0.0
+  ) -> tuple[str | None, int, bool]:
     """Runs the checker in a fresh conversation with read-only tools.
+
+    Args:
+      summary: What the checker gets as the engineer's summary; the final
+        message when `None`.
+      margin: Time the checker leaves at least (the mid-task check's reserve).
 
     Returns:
       The checker's final answer, or `None` without one (no time, or the model
@@ -1487,25 +1600,29 @@ class Agent:
         "context_window",
     ):
       setattr(checker, setting, getattr(self, setting))
-    checker.finish_margin = self.finish_margin + (
-        FIX_RESERVE_SEC if self.session.time_left() is not None else 0
+    checker.finish_margin = max(
+        self.finish_margin
+        + (FIX_RESERVE_SEC if self.session.time_left() is not None else 0),
+        margin,
     )
     checker.messages = [
         {
             "role": "system",
             "content": (SECURE_CHECKER if self.secure else CHECKER).format(
                 workdir=self.session.workdir, steps=CHECK_STEPS
-            ),
+            )
+            + (G_FIRST_CHECK_NOTE if self.g_first else ""),
         },
         {
             "role": "user",
             "content": CHECK_REQUEST.format(
                 instruction=self.session.instruction,
                 register=self.register_text() or NO_REGISTER,
-                summary=self.session.final_message,
+                summary=summary or self.session.final_message,
             ),
         },
     ]
+    inspected = asked = False  # e007: a verdict needs a look at the files
     for step in range(CHECK_STEPS + 1):
       left = self.session.time_left()
       if left is not None and left < checker.finish_margin:
@@ -1524,7 +1641,18 @@ class Agent:
       if reply.text or reply.calls:
         checker.messages.append(reply.message())
       if not reply.calls:
+        if (
+            self.g_first
+            and not inspected
+            and not asked
+            and visible(reply.text)
+            and step < CHECK_STEPS
+        ):
+          asked = True
+          checker.messages.append({"role": "user", "content": INSPECT_FIRST})
+          continue
         return visible(reply.text), step + 1, step == CHECK_STEPS
+      inspected = True
       for call in reply.calls.values():
         args = parse_arguments(call)
         if call["name"] not in readers:
