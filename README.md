@@ -84,6 +84,12 @@ problem before optimising further; a pass passes on what it could not verify. A 
 any file is asked for again, once. The model and the checker check every hard constraint in every case the task
 defines (each scenario, load case, circuit, zone, member), not only the governing one. The final check is unchanged.
 
+**Effort** (`REASONING_EFFORT: "high"`, `EFFORT_RECOVER: "1"`; when unset, a model starts at its highest level and a
+step down lasts). Every model starts at `high`: at its highest level (max for Claude, GLM, GPT-6 and DeepSeek-V4) a
+model's reasoning often fills the output limit before it acts. After such an overflow the effort steps down (reasoning
+overflow, above); three normal turns later it steps one level back up, never above the starting level, so that a few
+hard steps do not leave all the later work at the lowest effort.
+
 **Long silent reasoning.** A model at its highest effort can reason for many minutes without sending a byte (about 19
 for Claude Opus 5.5 on a design task). The starter's 15-minute client timeout re-sent such a request, throwing the
 reasoning away; model calls now wait up to 29 minutes, just under the egress proxy's 30-minute cut of silent

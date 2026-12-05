@@ -38,3 +38,7 @@ env:
   # G first: a mid-task independent check of the first complete deliverables, a verdict only after a look, every
   # hard constraint in every case (experiment e007; needs the constraint register and the deliverable check).
   G_FIRST: "1"
+  # Effort: start below the highest level, and step back up after an overflow's step down (experiment e008):
+  # REASONING_EFFORT is the starting level for the models whose highest is max (Claude, GLM, GPT-6, DeepSeek-V4).
+  REASONING_EFFORT: "high"
+  EFFORT_RECOVER: "1"

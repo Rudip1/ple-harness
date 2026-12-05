@@ -205,6 +205,13 @@ MODEL_TIMEOUT_SEC = 1740
 THINKING_FALLBACK = os.environ.get("THINKING_FALLBACK", "") == "1"
 EFFORT_LADDER = ("max", "high", "medium", "low")
 MAX_OVERFLOWS = 4
+# Effort recovery (EFFORT_RECOVER=1, with THINKING_FALLBACK=1): a step down was
+# for the rest of the task, so a few hard steps could leave all the later work
+# at the lowest effort. After RECOVER_TURNS normal turns in a row (visible text
+# or tool calls), the effort steps one level back up, never above the level the
+# task started at (EFFORT).
+EFFORT_RECOVER = os.environ.get("EFFORT_RECOVER", "") == "1"
+RECOVER_TURNS = 3
 OVERFLOW_NOTE = (
     "Your reasoning used the whole {limit}-token output limit before you acted."
     " Take one concrete step now: a tool call, or write what you have so far to"
@@ -1191,6 +1198,7 @@ class Agent:
     # empty once an endpoint refuses it
     self.effort = {"reasoning_effort": EFFORT}
     self.overflows = 0  # turns in a row whose reasoning filled the output limit
+    self.normal_turns = 0  # e008: normal turns in a row since the last step down or up
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
@@ -1281,6 +1289,12 @@ class Agent:
         self.session.final_message = text
       if visible(reply.text) or reply.calls:
         self.overflows = 0
+        self.normal_turns += 1
+        if EFFORT_RECOVER and self.normal_turns >= RECOVER_TURNS:
+          level = self.raise_effort()
+          if level:
+            self.normal_turns = 0
+            await self.session.log(f"effort back to {level}")
       if (
           THINKING_FALLBACK
           and not reply.calls
@@ -1289,6 +1303,7 @@ class Agent:
           and self.overflows < MAX_OVERFLOWS
       ):
         self.overflows += 1
+        self.normal_turns = 0
         level = self.lower_effort()
         await self.session.log(
             f"reasoning filled the {self.max_output}-token output limit"
@@ -2087,6 +2102,22 @@ class Agent:
     lower = EFFORT_LADDER[EFFORT_LADDER.index(level) + 1]
     self.effort = {**self.effort, "reasoning_effort": lower}
     return lower
+
+  def raise_effort(self) -> str | None:
+    """Steps `reasoning_effort` one level up EFFORT_LADDER, not above EFFORT.
+
+    Returns:
+      The new level, or `None` when it is at the starting level already (or
+      off the ladder, or no effort is sent at all).
+    """
+    level = self.effort.get("reasoning_effort")
+    if level not in EFFORT_LADDER or EFFORT not in EFFORT_LADDER:
+      return None
+    if EFFORT_LADDER.index(level) <= EFFORT_LADDER.index(EFFORT):
+      return None
+    higher = EFFORT_LADDER[EFFORT_LADDER.index(level) - 1]
+    self.effort = {**self.effort, "reasoning_effort": higher}
+    return higher
 
   def drop_effort(self, error: str) -> bool:
     """Stops sending `reasoning_effort` once an endpoint refuses it.
