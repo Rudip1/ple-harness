@@ -196,6 +196,11 @@ LINT_PROBLEMS = 30  # lint findings sent back, at most
 FIRST_MAX_PCT, FIRST_MIN_PCT = 97, 103  # as under HARD_GATE: no margin taken from a grader
 GATE_MAX_PCT, GATE_MIN_PCT = 97, 103  # under HARD_GATE alone
 FAMILY_LINE_RE = re.compile(r"^[ \t]*FAMILY[ \t]*\|[^\n]*$", re.I | re.M)
+INDEPENDENT_RE = re.compile(r"^\s*(?:balance|example|independent)\b", re.I)  # a HARD line's name
+INDEPENDENT_NA_RE = re.compile(r"^[ \t]*INDEPENDENT[ \t]*\|[ \t]*n/?a[ \t]*\|[ \t]*\S", re.I | re.M)
+VALUE_RE = re.compile(r"\bvalue\s*=\s*([-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?)", re.I)
+LIMIT_RE = re.compile(r"\blimit\s*=\s*([-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?)", re.I)
+EXACT_RE = re.compile(r"\b(?:exact|tolerance|equal|equals)\b", re.I)
 _UNITS = ("one two three four five six seven eight nine ten eleven twelve thirteen"
           " fourteen fifteen sixteen seventeen eighteen nineteen").split()
 _TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
@@ -1125,7 +1130,9 @@ state it. The harness reads the map at every save_version and before your summar
 in against what comes out, computed from the inputs themselves), signs, units, limiting cases, a different method or \
 source, a hand calculation of a simple sub-case. Rerunning the same model or rereading your own reasoning does not \
 count. Where the documents give an example with a known result, check your implementation against it. Give each \
-such check its HARD line.
+such check its HARD line, named for what it is: `HARD | balance: <what> | ...` or `HARD | example: <which> | ...`. \
+The harness refuses to finish without at least one; where none can apply (a memo, a review), print \
+`INDEPENDENT | n/a | <why>` instead.
 - Margins from the task's own documents: where they state how closely reported values must agree with a check or a \
 re-analysis (a tolerance), find it, record it, and keep each hard check's margin wider than that tolerance, so that a \
 re-analysis by another method still finds every limit met.
@@ -3324,6 +3331,7 @@ class Agent:
     extra = 0
     if self.hard_first:
       first = await self.first_problems(names)
+      first += self.enforced_problems(lines, output)
       problems += first
       extra = len(first)
       gate.update(self.first_found)
@@ -3353,6 +3361,49 @@ class Agent:
             else ""
         )
     )
+
+  @staticmethod
+  def enforced_problems(lines: list[Any], output: str) -> list[str]:
+    """e011, read from the script's own lines (no model): at least one
+    independent check (a balance or an example line, or a reasoned n/a), and
+    PASS lines whose value is within the margin of their limit.
+
+    Args:
+      lines: the HARD_LINE_RE matches.
+      output: the script's output.
+
+    Returns:
+      The problem lines.
+    """
+    problems = []
+    if lines and not INDEPENDENT_NA_RE.search(output) and not any(
+        INDEPENDENT_RE.match(m.group(1).split("|")[0]) for m in lines
+    ):
+      problems.append(
+          "- no independent check: add a line `HARD | balance: <what> | ...`"
+          " (a balance computed from the inputs themselves) or `HARD |"
+          " example: <which> | ...` (an example with a known result,"
+          " reproduced), or print `INDEPENDENT | n/a | <why none applies>`."
+      )
+    low, high = GATE_MAX_PCT / 100, GATE_MIN_PCT / 100
+    for m in lines:
+      if m.group(2).upper() != "PASS" or EXACT_RE.search(m.group(0)):
+        continue
+      value, limit = VALUE_RE.search(m.group(0)), LIMIT_RE.search(m.group(0))
+      if not value or not limit:
+        continue
+      v, lim = float(value.group(1)), float(limit.group(1))
+      if v <= 0 or lim <= 0:
+        continue
+      if low < v / lim < high:
+        problems.append(
+            f"- margin: {m.group(0).strip()[:200]}: the value is within"
+            f" {round(100 - GATE_MAX_PCT)} % of its limit, so it is not a PASS"
+            f" (at most {GATE_MAX_PCT} % of a maximum, at least"
+            f" {GATE_MIN_PCT} % of a minimum; mark an exact value or a stated"
+            " tolerance with `exact` or `tolerance` in the line)."
+        )
+    return problems[:GATE_PROBLEMS]
 
   @staticmethod
   def notes_text(gate: dict[str, Any]) -> str:
