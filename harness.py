@@ -173,6 +173,86 @@ SWEEP_SHOW_CHARS = 8000  # of the sweep, in the conversation; all of it in its f
 GATE_PROBLEMS = 40  # problem lines sent back, at most
 HARD_LINE_RE = re.compile(r"^[ \t]*HARD[ \t]*\|(.+)\|[ \t]*(PASS|FAIL)(?:ED)?\b.*$", re.I | re.M)
 UNCHECKED_LINE_RE = re.compile(r"^[ \t]*UNCHECKED[ \t]*\|.*$", re.I | re.M)
+# e011 hard first (HARD_FIRST=1, inside HARD_GATE): the task's own grading text
+# sets the target (how many hard families it checks); the model maps every
+# family to its HARD lines and register rows in FAMILIES_FILE; the harness lints
+# the model's requirement register (LINT_SCRIPT, no model call: clauses found in
+# the documents cited, no superseded revision);
+# and the objective waits until all of it passes. All of it read from the task and its files, nothing else.
+HARD_FIRST = os.environ.get("HARD_FIRST", "") == "1"
+# Pravin's design decision (2026-12-06), its own flag so that it can be measured
+# apart: every source of a requirement registered, the standards library
+# included, per-row limits counted literally
+REGISTER_SOURCES = os.environ.get("REGISTER_SOURCES", "") == "1"
+SOURCES_RULE = """ register every document a requirement or an input value comes \
+from, each in its own row next to the rule that requires it: the rule's clause, and the model file, survey or scan \
+report, drawing note, schedule or catalogue the value was taken from. The standards library the task provides is part \
+of the document set: register the clauses of it that govern. Obey any per-row limits the task states, counted \
+literally over the whole row, every cell and the prose included."""
+FAMILIES_FILE = GATE_DIR + "/families.txt"
+LINT_OK_FILE = GATE_DIR + "/lint_ok.txt"
+LINT_SEC = 150
+LINT_PROBLEMS = 30  # lint findings sent back, at most
+FIRST_MAX_PCT, FIRST_MIN_PCT = 97, 103  # as under HARD_GATE: no margin taken from a grader
+GATE_MAX_PCT, GATE_MIN_PCT = 97, 103  # under HARD_GATE alone
+FAMILY_LINE_RE = re.compile(r"^[ \t]*FAMILY[ \t]*\|[^\n]*$", re.I | re.M)
+_UNITS = ("one two three four five six seven eight nine ten eleven twelve thirteen"
+          " fourteen fifteen sixteen seventeen eighteen nineteen").split()
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+COUNT_WORDS = {w: i + 1 for i, w in enumerate(_UNITS)}
+for _i, _t in enumerate(_TENS):
+  COUNT_WORDS[_t] = 20 + 10 * _i
+  for _j, _u in enumerate(_UNITS[:9]):
+    COUNT_WORDS[f"{_t}-{_u}"] = COUNT_WORDS[f"{_t} {_u}"] = 20 + 10 * _i + _j + 1
+_COUNT = r"(\d{1,3}|" + "|".join(
+    re.escape(w) for w in sorted(COUNT_WORDS, key=len, reverse=True)) + r")"
+HARD_COUNT_RE = re.compile(
+    r"\b" + _COUNT + r"\s+(?:hard|mandatory)\s+(?:[a-z-]+\s+)?"
+    r"(?:families|constraints|requirements|checks|criteria|gates)\b", re.I)
+FAMILY_COUNT_RE = re.compile(r"\b" + _COUNT + r"\s+(?:[a-z-]+\s+)?families\b", re.I)
+GRADING_HEAD_RE = re.compile(
+    r"^(#{1,6})[ \t]+[^\n]*?(grad|scor|assess|evaluat|acceptance)", re.I | re.M)
+
+
+def count_value(word: str) -> int:
+  word = " ".join(word.lower().split())
+  return int(word) if word.isdigit() else COUNT_WORDS.get(word, 0)
+
+
+def grading_targets(text: str) -> dict[str, Any]:
+  """What the task's own grading text says about hard families (no model).
+
+  Returns:
+    `hard` (the number of hard families or constraints it states, or None),
+    `families` (all families, or None), `section` (its grading text,
+    clipped) and `matches` (the phrases the count came from).
+  """
+  text = text or ""
+  hard = [count_value(m.group(1)) for m in HARD_COUNT_RE.finditer(text)]
+  families = [count_value(m.group(1)) for m in FAMILY_COUNT_RE.finditer(text)]
+  matches = [m.group(0) for m in HARD_COUNT_RE.finditer(text)][:10]
+  hard = [n for n in hard if 0 < n < 500]
+  section = ""
+  head = GRADING_HEAD_RE.search(text)
+  if head:
+    level = len(head.group(1))
+    end = len(text)
+    for m in re.finditer(r"^(#{1,6})[ \t]+", text[head.end():], re.M):
+      if len(m.group(1)) <= level:
+        end = head.end() + m.start()
+        break
+    section = text[head.start():end].strip()
+  elif hard:
+    at = HARD_COUNT_RE.search(text).start()
+    section = text[max(0, at - 1200):at + 1200].strip()
+  return {
+      "hard": max(hard) if hard else None,
+      "families": max([n for n in families if 0 < n < 500], default=None),
+      "section": section[:3000],
+      "matches": matches,
+  }
+
+
 # Deliverable contract (DELIVERABLE_CHECK=1): the model records each deliverable
 # with its path (record_constraints, kind "deliverable"). Without a model call,
 # the harness checks that each one exists, is not empty and opens in its
@@ -258,7 +338,8 @@ KEY = re.compile(
 TEXT = (".md", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".tex", ".rst", ".html", ".htm",
         ".xml", ".ini", ".cfg", ".log", ".py", ".m")
 OFFICE = (".docx", ".xlsx", ".xlsm", ".pptx")
-SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache", "tests", "solution", "solutions"}
+SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache", "tests", "test", "solution", "solutions",
+        "verifier", "verifiers", "grader", "graders", "grading", "reference", "references", "expected", "oracle"}
 def xml_text(data):
   data = re.sub(r"<w:tab/>|</c>", " | ", data)
   data = re.sub(r"</w:p>|</a:p>|<w:br/>|</si>|</row>", "\n", data)
@@ -281,6 +362,16 @@ def pdf(path):
     return None
   wait = max(1, min(60, remaining()))
   return subprocess.run([tool, "-layout", path, "-"], capture_output=True, timeout=wait).stdout.decode("utf-8", "replace")
+if a.get("corpus"):  # the task's own files, before the model writes any (e011's lint reads only these)
+  listed = []
+  for folder, dirs, names in os.walk(a["root"]):
+    dirs[:] = sorted(d for d in dirs if d.lower() not in SKIP and not d.startswith("."))
+    listed += [os.path.join(folder, n) for n in sorted(names)]
+    if len(listed) > 200000:
+      break
+  os.makedirs(os.path.dirname(a["corpus"]), exist_ok=True)
+  with open(a["corpus"], "w", encoding="utf-8") as f:
+    json.dump(listed, f)
 seen, hits, read, unread, spent = set(), [], 0, [], False
 for folder, dirs, names in os.walk(a["root"]):
   dirs[:] = [] if spent else sorted(d for d in dirs if d.lower() not in SKIP and not d.startswith("."))
@@ -330,6 +421,345 @@ for h in hits:
   head.append(h)
   size += len(h) + 1
 print(json.dumps({"read": read, "unread": unread[:20], "found": len(hits), "shown": len(head), "head": "\n".join(head)}))
+"""
+
+# e011: lints the model's requirement register against the task's own files
+# (stdlib, in the task container; runs no model)
+LINT_SCRIPT = r"""
+import csv, hashlib, html, io, json, os, re, subprocess, sys, time, zipfile
+a = json.loads(sys.argv[1])
+T0 = time.time()
+ROOT = a["root"]
+SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache", "tests", "test", "solution", "solutions",
+        "verifier", "verifiers", "grader", "graders", "grading", "reference", "references", "expected", "oracle"}
+TEXT = (".md", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".tex", ".rst", ".html", ".htm", ".xml",
+        ".ifc", ".log", ".ini", ".cfg", ".dxf")
+OFFICE = (".docx", ".xlsx", ".xlsm", ".pptx")
+CACHE = a.get("cache") or "/tmp/ple-gate/lint_cache"
+def left():
+  return a["budget_sec"] - (time.time() - T0)
+def norm(s):
+  return re.sub(r"[^a-z0-9]+", "", str(s).lower())
+def words(s):
+  return set(re.findall(r"[a-z0-9]+", str(s).lower()))
+def attrs(tag):
+  return dict(re.findall(r'([\w:]+)="([^"]*)"', tag))
+def xml_text(x):
+  x = re.sub(r"<(?:w:p|a:p|text:p|row)\b[^>]*>", "\n", x)
+  return html.unescape(re.sub(r"<[^>]+>", " ", x))
+def office_text(data):
+  out = []
+  with zipfile.ZipFile(io.BytesIO(data)) as z:
+    for n in z.namelist():
+      if n.endswith(".xml") and (n.startswith(("word/", "ppt/slides/", "xl/worksheets/")) or n == "xl/sharedStrings.xml"):
+        out.append(xml_text(z.read(n).decode("utf-8", "replace")))
+  return "\n".join(out)
+def pdf_text(path):
+  try:
+    r = subprocess.run(["pdftotext", "-layout", path, "-"], capture_output=True, timeout=max(5, min(60, left())))
+    if r.returncode == 0 and r.stdout.strip():
+      return r.stdout.decode("utf-8", "replace")
+  except Exception:
+    pass
+  if left() < 20:  # the libraries below have no time limit of their own
+    return None
+  for mod in ("fitz", "pymupdf"):
+    try:
+      m = __import__(mod)
+      with m.open(path) as d:
+        return "\n".join(p.get_text() for p in d)
+    except Exception:
+      pass
+  try:
+    import pdfplumber
+    with pdfplumber.open(path) as d:
+      return "\n".join((p.extract_text() or "") for p in d.pages)
+  except Exception:
+    return None
+def file_text(path):
+  try:
+    st = os.stat(path)
+    key = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime}".encode()).hexdigest()
+    cached = os.path.join(CACHE, key)
+    if os.path.exists(cached):
+      with open(cached, encoding="utf-8", errors="replace") as f:
+        return f.read()
+    if left() < 10:
+      return None
+    low = path.lower()
+    text = None
+    if low.endswith(".pdf"):
+      text = pdf_text(path)
+    elif low.endswith(OFFICE):
+      with open(path, "rb") as f:
+        text = office_text(f.read())
+    elif low.endswith(TEXT) or "." not in os.path.basename(low):
+      with open(path, "rb") as f:
+        text = f.read(20_000_000).decode("utf-8", "replace")
+    if text is not None:
+      os.makedirs(CACHE, exist_ok=True)
+      with open(cached + ".part", "w", encoding="utf-8") as f:
+        f.write(text)
+      os.replace(cached + ".part", cached)
+    return text
+  except Exception:
+    return None
+def col_index(ref):
+  n = 0
+  for ch in re.match(r"[A-Z]*", ref).group(0):
+    n = n * 26 + ord(ch) - 64
+  return max(n - 1, 0)
+def xlsx_tables(data):
+  z = zipfile.ZipFile(io.BytesIO(data))
+  names = set(z.namelist())
+  shared = []
+  if "xl/sharedStrings.xml" in names:
+    x = z.read("xl/sharedStrings.xml").decode("utf-8", "replace")
+    for si in re.findall(r"<si\b[^>]*>(.*?)</si>", x, re.S):
+      shared.append(html.unescape("".join(re.findall(r"<t\b[^>]*>(.*?)</t>", si, re.S))))
+  rels = {}
+  if "xl/_rels/workbook.xml.rels" in names:
+    for tag in re.findall(r"<Relationship\b[^>]*>", z.read("xl/_rels/workbook.xml.rels").decode("utf-8", "replace")):
+      d = attrs(tag)
+      rels[d.get("Id")] = d.get("Target", "")
+  for tag in re.findall(r"<sheet\b[^>]*>", z.read("xl/workbook.xml").decode("utf-8", "replace")):
+    d = attrs(tag)
+    target = rels.get(d.get("r:id"), "").lstrip("/")
+    target = target if target.startswith("xl/") else "xl/" + target
+    if target not in names:
+      continue
+    x = z.read(target).decode("utf-8", "replace")
+    rows = []
+    for row in re.findall(r"<row\b[^>]*>(.*?)</row>", x, re.S):
+      cells = {}
+      for m in re.finditer(r"<c\b([^>]*?)(?:/>|>(.*?)</c>)", row, re.S):
+        c = attrs(m.group(1))
+        body = m.group(2) or ""
+        v = re.search(r"<v>(.*?)</v>", body, re.S)
+        if c.get("t") == "s" and v:
+          val = shared[int(v.group(1))]
+        elif c.get("t") == "inlineStr":
+          val = html.unescape("".join(re.findall(r"<t\b[^>]*>(.*?)</t>", body, re.S)))
+        else:
+          val = html.unescape(v.group(1)) if v else ""
+        cells[col_index(c["r"]) if c.get("r") else len(cells)] = val
+      if cells:
+        rows.append([cells.get(i, "") for i in range(max(cells) + 1)])
+    yield html.unescape(d.get("name", "")), rows
+def tables(name, data):
+  low = name.lower()
+  try:
+    if low.endswith((".xlsx", ".xlsm")):
+      yield from ((f"{name} [{sheet}]", rows) for sheet, rows in xlsx_tables(data))
+    elif low.endswith((".csv", ".tsv")):
+      text = data.decode("utf-8-sig", "replace")
+      yield name, list(csv.reader(io.StringIO(text), delimiter="\t" if low.endswith(".tsv") else ","))
+  except Exception:
+    return
+def deliverable_tables():
+  for p in a["paths"]:
+    p = p if os.path.isabs(p) else os.path.join(ROOT, p)
+    found = []
+    if os.path.isdir(p):
+      for d, dirs, fs in os.walk(p):
+        found += [os.path.join(d, f) for f in fs]
+    elif os.path.isfile(p):
+      found = [p]
+    for f in found:
+      low = f.lower()
+      try:
+        if low.endswith(".zip"):
+          with zipfile.ZipFile(f) as z:
+            for n in z.namelist():
+              if n.lower().endswith((".xlsx", ".xlsm", ".csv", ".tsv")):
+                yield from tables(f"{os.path.basename(f)}/{n}", z.read(n))
+        elif low.endswith((".xlsx", ".xlsm", ".csv", ".tsv")):
+          with open(f, "rb") as h:
+            yield from tables(os.path.basename(f), h.read())
+      except Exception:
+        continue
+def register_rows():
+  out = []
+  for name, rows in deliverable_tables():
+    for i, row in enumerate(rows[:5]):
+      heads = [norm(c) for c in row]
+      doc = next((j for j, h in enumerate(heads) if h.startswith("document") or h in ("doc", "source", "sourcedocument")), None)
+      clause = next((j for j, h in enumerate(heads) if "clause" in h or h in ("section", "reference")), None)
+      if doc is None or clause is None:
+        continue
+      for k, r in enumerate(rows[i + 1:], start=i + 2):
+        if any(str(c).strip() for c in r):
+          r = list(r) + [""] * (len(row) - len(r))
+          out.append({"where": f"{name} row {k}", "cells": [str(c) for c in r], "doc": str(r[doc]).strip(),
+                      "clause": str(r[clause]).strip()})
+      break
+  return out
+skip_files = set()
+for p in a["paths"]:
+  p = os.path.realpath(p if os.path.isabs(p) else os.path.join(ROOT, p))
+  skip_files.add(p)
+REV = re.compile(r"^(.*?)(?:[\s_.-]*rev(?:ision)?[\s_.-]*([0-9]+|[a-z])|[\s_-]r([0-9]+|[a-z]))$", re.I)
+def rev_of(m):
+  return (m.group(2) or m.group(3)).lower()
+def task_files():
+  try:  # the list the sweep took before the model wrote anything
+    with open(a.get("corpus") or "", encoding="utf-8") as f:
+      return [p for p in json.load(f) if os.path.isfile(p)]
+  except (OSError, ValueError, TypeError):
+    pass
+  out = []
+  for d, dirs, fs in os.walk(ROOT):
+    dirs[:] = [x for x in dirs if x.lower() not in SKIP and not x.startswith(".")]
+    out += [os.path.join(d, f) for f in fs]
+    if left() < a["budget_sec"] / 2 or len(out) > 200000:
+      break
+  return out
+def doc_words(stem):
+  w = words(stem)
+  w |= {re.sub(r"^(?:rev|r)(?=[0-9a-z]$)", "rev", x) for x in w}
+  return w
+corpus = []
+for path in task_files():
+  full = os.path.realpath(path)
+  if full in skip_files or any(full.startswith(s + os.sep) for s in skip_files):
+    continue
+  stem = os.path.splitext(os.path.basename(full))[0]
+  ident = re.match(r"[A-Za-z0-9]+(?:[-.][A-Za-z0-9]+)*", stem)
+  corpus.append({"path": full, "stem": stem, "n": norm(stem), "w": words(stem),
+                 "id": norm(ident.group(0)) if ident and re.search(r"\d", ident.group(0)) else "",
+                 "rev": (rev_of(REV.match(stem)) if REV.match(stem) else "")})
+later = {}
+groups = {}
+for c in corpus:
+  m = REV.match(c["stem"])
+  if m and norm(m.group(1)):
+    groups.setdefault(norm(m.group(1)), []).append((rev_of(m), c))
+for base, items in groups.items():
+  digits = all(r.isdigit() for r, _ in items)
+  letters = all(r.isalpha() for r, _ in items)
+  if len(items) < 2 or not (digits or letters):
+    continue
+  key = (lambda r: int(r)) if digits else (lambda r: r)
+  top = max(items, key=lambda t: key(t[0]))
+  for r, c in items:
+    if key(r) < key(top[0]):
+      later[c["path"]] = os.path.basename(top[1]["path"])
+def match_doc(cell):
+  n, w = norm(cell), words(cell)
+  if len(n) < 3:
+    return []
+  rev = re.search(r"\b(?:rev(?:ision)?|r)[\s_.-]*([0-9]+|[a-z])\s*$", str(cell), re.I)
+  rev = rev.group(1).lower() if rev else ""
+  best, found = 0.0, []
+  for c in corpus:
+    if c["n"] and len(c["n"]) >= 4 and (c["n"] in n or n in c["n"]):
+      score = 1.0 + min(len(c["n"]), len(n)) / max(len(c["n"]), len(n))
+    elif c["id"] and len(c["id"]) >= 3 and n.startswith(c["id"]) and (not rev or not c["rev"] or rev == c["rev"]):
+      score = 0.9 + (0.05 if rev and rev == c["rev"] else 0)  # a document number, and its revision when cited
+    elif c["w"] and w:
+      score = len(c["w"] & w) / len(c["w"] | w)
+    else:
+      score = 0.0
+    if score > best + 1e-9:
+      best, found = score, [c]
+    elif abs(score - best) < 1e-9 and score > 0:
+      found.append(c)
+  return found if best >= 0.5 else []
+CLAUSE_PREFIX = re.compile(r"^(?:clause|cl\.?|section|sec\.?|§+|para(?:graph)?\.?|art(?:icle)?\.?)\s*", re.I)
+def clause_in(part, text):
+  part = CLAUSE_PREFIX.sub("", part.strip()).strip(" .")
+  if not part:
+    return True
+  if re.fullmatch(r"\d+(?:\.\d+)*[a-z]?", part, re.I):
+    return re.search(r"(?<![\d.])" + re.escape(part) + r"(?![\d])", text) is not None
+  flat = " ".join(text.lower().split())
+  return " ".join(part.lower().split()) in flat
+ok_docs, ok_clauses, ok_target = set(), set(), ""
+try:
+  with open(a["ok"], encoding="utf-8", errors="replace") as f:
+    for line in f:
+      parts = [x.strip() for x in line.split("::")]
+      if len(parts) == 2 and norm(parts[0]) == "target":
+        ok_target = parts[1]
+      elif len(parts) == 2 and parts[0]:
+        ok_docs.add(norm(parts[0]))
+      elif len(parts) >= 3 and parts[0]:
+        ok_clauses.add((norm(parts[0]), norm(parts[1])))
+except OSError:
+  pass
+rows = register_rows()
+problems, accepted, unread = [], [], []
+wrong = 0
+heads = {}
+for r in rows:
+  if left() < 5:
+    unread.append("time ran out before " + r["where"])
+    break
+  joined = " | ".join(r["cells"])
+  bad = []
+  docs = match_doc(r["doc"]) if r["doc"] else []
+  dn = norm(r["doc"])
+  if not r["doc"]:
+    bad.append("no document")
+  elif not docs:
+    (accepted if dn in ok_docs else bad).append(f"document '{r['doc']}' not found among the task's files")
+  else:
+    stale = [c for c in docs if c["path"] in later]
+    if len(stale) == len(docs):
+      (accepted if dn in ok_docs else bad).append(
+          f"'{r['doc']}' looks superseded: a later revision exists ({later[stale[0]['path']]})")
+    texts = [t for t in (file_text(c["path"]) for c in docs) if t is not None]
+    for t in texts:
+      if t not in heads:
+        heads[t] = re.search(
+            r"(?:\bthis\s+(?:document|revision|edition|issue|report|drawing|specification|study)\s+(?:is|has\s+been)\s+"
+            r"|^\W*)(superseded|withdrawn)\b", t[:600], re.I | re.M)
+    if texts and any(heads[t] for t in texts) and not stale:
+      (accepted if dn in ok_docs else bad).append(f"'{r['doc']}' says '{next(heads[t] for t in texts if heads[t]).group(1)}' on its first page")
+    if not texts:
+      unread.append(f"{r['where']}: '{r['doc']}' could not be read")
+    else:
+      for part in [x for x in re.split(r"[;,]", r["clause"]) if x.strip()]:
+        if not any(clause_in(part, t) for t in texts):
+          (accepted if (dn, norm(part)) in ok_clauses else bad).append(
+              f"clause '{part.strip()}' not found in '{os.path.basename(docs[0]['path'])}'")
+  if bad:
+    wrong += 1
+    problems.append(f"{r['where']}: " + "; ".join(bad))
+families = []
+try:
+  with open(a["families"], encoding="utf-8", errors="replace") as f:
+    fam_text = f.read()
+except OSError:
+  fam_text = None
+if fam_text is not None:
+  for line in fam_text.splitlines():
+    if not re.match(r"^\s*FAMILY\s*\|", line, re.I):
+      continue
+    parts = [x.strip() for x in line.split("|")[1:]]
+    name = parts[0] if parts else ""
+    lines_part = next((x for x in parts[1:] if x.lower().startswith("lines")), "")
+    reg_part = next((x for x in parts[1:] if x.lower().startswith("register")), "")
+    names = [x.strip() for x in lines_part.split(":", 1)[-1].split(";") if x.strip()] if lines_part else []
+    refs = [x.strip() for x in reg_part.split(":", 1)[-1].split(";") if x.strip()] if reg_part else []
+    missing = []
+    for ref in refs:
+      d, _, cl = ref.partition("::")
+      dn, cn = norm(d), norm(cl)
+      hit = any((dn and (dn in norm(r["doc"]) or norm(r["doc"]) in dn) and norm(r["doc"]))
+                and (not cn or any(cn == norm(CLAUSE_PREFIX.sub("", x.strip())) or cn in norm(r["clause"])
+                                   for x in re.split(r"[;,]", r["clause"])))
+                for r in rows)
+      if not hit:
+        missing.append(ref)
+    families.append({"name": name[:120], "lines": [x[:120] for x in names[:20]], "refs": len(refs),
+                     "missing": missing[:5]})
+    if len(families) >= 300:
+      break
+print(json.dumps({"ok_target": ok_target, "tables": len({r["where"].rsplit(" row ", 1)[0] for r in rows}), "rows": len(rows),
+                  "wrong": wrong, "problems": [p[:300] for p in problems[:60]], "accepted": accepted[:40],
+                  "unread": unread[:20],
+                  "families": families if fam_text is not None else None}))
 """
 
 VERSION_SCRIPT = r"""
@@ -672,13 +1102,53 @@ must: read the tables, criteria and notes too.
 themselves (the graded files, not your notes or working results), recomputes every recorded hard constraint in every \
 case the task defines, and prints one line for each constraint and case:
   HARD | <constraint> | <case> | value=<value and unit> | limit=<limit and unit> | PASS
-with FAIL instead of PASS when it does not hold. PASS needs a margin: at most 97 % of a maximum and at least 103 % of \
+with FAIL instead of PASS when it does not hold. PASS needs a margin: at most {max_pct} % of a maximum and at least {min_pct} % of \
 a minimum, unless the task sets an exact value or its own tolerance. A constraint it cannot compute from the \
 deliverables prints UNCHECKED | <constraint> | <why>. Use only what python3 in the container has, and write no \
 file from it: it only reads and prints.
 - The harness runs the script itself, at every save_version and when you answer with your summary. A version is good \
 only when every line is PASS and every recorded hard constraint has a line; while one fails, is unchecked or has no \
 line and time is left, your summary comes back with the lines to fix."""
+
+HARD_FIRST_RULES = """
+- The order of the work: produce, check independently, state explicitly. The objective pays nothing while one hard \
+requirement fails, so optimise it only once every hard family is found, recorded, checked and passing.
+- Read literally where a machine reads: the file names, sheet names, columns, units, sign conventions and matching \
+rules the task defines are a schema, to follow word for word. Read for intent where an engineer reads: a request to \
+check something means finding out whether it holds, from the record, not confirming it.
+- Find every hard family. {target}Map each area the task's grading text names to the families in it, and keep the map \
+in {families}, one line per family:
+  FAMILY | <family> | lines: <HARD line name>; <HARD line name> | register: <document> :: <clause>; ...
+naming the HARD lines of {script} that check it and, when the task asks for a requirements register, the rows that \
+state it. The harness reads the map at every save_version and before your summary.
+- Check the work with something other than the method that produced it: a conservation law or balance (what goes \
+in against what comes out, computed from the inputs themselves), signs, units, limiting cases, a different method or \
+source, a hand calculation of a simple sub-case. Rerunning the same model or rereading your own reasoning does not \
+count. Where the documents give an example with a known result, check your implementation against it. Give each \
+such check its HARD line.
+- Margins from the task's own documents: where they state how closely reported values must agree with a check or a \
+re-analysis (a tolerance), find it, record it, and keep each hard check's margin wider than that tolerance, so that a \
+re-analysis by another method still finds every limit met.
+- State every claim explicitly, traceably and unambiguously: one sentence per finding with its value and its \
+source; numbers in their plainest form, in the source's own units, no formulas inside prose. Whoever reads it next, \
+code or an engineer, must not have to infer anything.
+- A requirements register, when the task asks for one:{sources} The harness checks each row against the task's \
+files: the clause must occur in the document cited, and that document must be the governing revision. A finding you have confirmed wrong (a scanned page, the governing document after all): \
+write `<document> :: <clause> :: <reason>` or `<document> :: <reason>` to {lint_ok}.
+- Memos, reviews and replies: list the findings first (each discrepancy, missing document or breach), decide from \
+that list, then state each as above with its disposition and who must do what. Check the addressee, headings and file \
+name against the request. Model files you produce (IFC and the like): validate them by a script before submitting."""
+
+COUNT_REMINDER = """Your hard check passes, but:
+{notes}
+A hard family you have not found is not checked, and one miss is enough to lose the objective's credit. Look again, \
+area by area of the task's grading text; record, check and map what you find, save the version, and answer with your \
+summary again (or say why the count is met)."""
+
+GRADING_NOTE = """
+
+[Harness: the grading text above states {hard} hard families{of_all}. Find, record and check all {hard} before you \
+optimise anything; map them in {families}.]"""
 
 SWEEP_NOTE = """
 
@@ -1587,6 +2057,13 @@ class Agent:
     self.gate_rounds = 0
     self.unverified_rounds = 0
     self.last_gate: dict[str, Any] | None = None
+    # e011: hard first, with the task's own grading targets
+    self.hard_first = self.gate and HARD_FIRST
+    self.first_found: dict[str, Any] = {}
+    self.count_reminded = False
+    self.targets: dict[str, Any] = {
+        "hard": None, "families": None, "section": "",
+        "matches": []}
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1599,6 +2076,13 @@ class Agent:
           workdir=self.session.workdir
       )
     mcp = await self.connect_mcp()
+    if self.hard_first:
+      self.targets = grading_targets(self.session.instruction)
+      await self.session.log(
+          f"hard first: the grading text states {self.targets['hard']} hard"
+          f" families of {self.targets['families']}"
+          f" (matches: {self.targets['matches']})"
+      )
     left = self.total_time = self.session.time_left()
     self.started = time.time()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
@@ -1635,16 +2119,32 @@ class Agent:
                         requirements=f"{GATE_DIR}/requirements.txt",
                         script=self.gate_script(),
                         workdir=self.session.workdir,
+                        max_pct=FIRST_MAX_PCT if self.hard_first else GATE_MAX_PCT,
+                        min_pct=FIRST_MIN_PCT if self.hard_first else GATE_MIN_PCT,
                     )
                     if self.gate
                     else ""
-                ),
+                )
+                + (self.hard_first_rules() if self.hard_first else ""),
             ),
         },
         {
             "role": "user",
             "content": self.session.instruction
-            + (await self.sweep() if self.gate else ""),
+            + (await self.sweep() if self.gate else "")
+            + (
+                GRADING_NOTE.format(
+                    hard=self.targets["hard"],
+                    of_all=(
+                        f" (of {self.targets['families']} in all)"
+                        if self.targets["families"]
+                        else ""
+                    ),
+                    families=FAMILIES_FILE,
+                )
+                if self.hard_first and self.targets["hard"]
+                else ""
+            ),
         },
     ]
     # head: the text of an answer cut off at the output limit
@@ -2002,6 +2502,8 @@ class Agent:
           gate=gate["ok"], gate_ranked=gate["ranked"],
           gate_problems=gate["score"], gate_recorded=gate["recorded"],
       )
+      if self.hard_first:
+        version["gate_inputs"] = await self.gate_inputs()
     self.versions.append(version)
     self.base = version
     await self.session.log(
@@ -2044,9 +2546,42 @@ class Agent:
       )
       if same:
         self.base = same
+        if not self.gate:
+          return (
+              f"Already saved: your deliverables are version {same['n']}"
+              f"{objective_text(same)}."
+          )
+        # the check script, the family map or the lint exceptions may have
+        # changed: then the version's hard check is taken again
+        stamp = await self.gate_inputs()
+        if stamp is not None and stamp == same.get("gate_inputs"):
+          return (
+              f"Already saved: your deliverables are version {same['n']}"
+              f"{objective_text(same)}, and nothing the hard check reads has"
+              " changed since it was checked."
+          )
+        gate = await self.hard_check()
+        same["gate_inputs"] = stamp
+        if gate["ok"] or not same.get("gate"):  # a recheck never downgrades
+          same.update(
+              gate=gate["ok"], gate_ranked=gate["ranked"],
+              gate_problems=gate["score"], gate_recorded=gate["recorded"],
+          )
+        await self.session.log(
+            f"versions: v{same['n']} checked again; gate"
+            f" {'PASS' if gate['ok'] else 'not passed'}: {self.gate_text(gate)}"
+        )
         return (
             f"Already saved: your deliverables are version {same['n']}"
-            f"{objective_text(same)}."
+            f"{objective_text(same)}. Hard check ({self.gate_script()}) taken"
+            f" again: {self.gate_text(gate)}."
+            + (
+                " Every hard constraint passes: this is a good version."
+                if gate["ok"]
+                else " It is not a good version until the check passes in"
+                " full:\n" + "\n".join(gate["problems"][:GATE_PROBLEMS])
+            )
+            + self.notes_text(gate)
         )
     version = await self.keep_version(paths, note, objective, "")
     if isinstance(version, str):
@@ -2061,6 +2596,7 @@ class Agent:
               else " It is not a good version until the check passes in full:"
               "\n" + "\n".join(self.last_gate["problems"][:GATE_PROBLEMS])
           )
+          + self.notes_text(self.last_gate)
       )
     return (
         f"Version {version['n']} saved{objective_text(version)}.{gate} The graded"
@@ -2658,6 +3194,8 @@ class Agent:
         "root": workdir, "out": f"{GATE_DIR}/requirements.txt",
         "show": SWEEP_SHOW_CHARS,
     }
+    if self.hard_first:
+      args["corpus"] = f"{GATE_DIR}/corpus.json"
     limit = SWEEP_SEC
     if self.total_time:
       limit = min(limit, max(30, int(SWEEP_SHARE * self.total_time)))
@@ -2783,11 +3321,19 @@ class Agent:
           f"- it has lines for {len(names)} constraints, but {hard} hard"
           " constraints are recorded: give each its line."
       )
+    extra = 0
+    if self.hard_first:
+      first = await self.first_problems(names)
+      problems += first
+      extra = len(first)
+      gate.update(self.first_found)
     gate["problems"] = problems
     gate["ok"] = not problems
     crashed = bool(result.get("exit_code") or result.get("timed_out"))
     gate["ranked"] = bool(lines) and not crashed and not unread
-    gate["score"] = len(fails) + len(unchecked) + max(0, hard - len(names))
+    gate["score"] = (
+        len(fails) + len(unchecked) + max(0, hard - len(names)) + extra
+    )
     self.last_gate = gate
     return gate
 
@@ -2798,7 +3344,148 @@ class Agent:
         f"{gate['pass']} PASS, {gate['fail']} FAIL, {gate['unchecked']}"
         f" UNCHECKED, {gate['covered']} of {gate['recorded']} recorded hard"
         " constraints with a line"
+        + (
+            f"; families {gate['families']}"
+            + (f" of {gate['target']}" if gate.get("target") else "")
+            + f", register {gate['lint_rows']} rows, {gate['lint_wrong']}"
+            " with findings"
+            if "families" in gate
+            else ""
+        )
     )
+
+  @staticmethod
+  def notes_text(gate: dict[str, Any]) -> str:
+    """e011's notes on a hard check (the family count): to act on, not a
+    reason the version is refused."""
+    notes = gate.get("notes") or []
+    return ("\nAlso:\n" + "\n".join(notes)) if notes else ""
+
+  async def gate_inputs(self) -> str | None:
+    """When the gate's own inputs (check script, family map, lint
+    exceptions) last changed, or None if that could not be read."""
+    files = " ".join(
+        shlex.quote(f)
+        for f in (self.gate_script(), FAMILIES_FILE, LINT_OK_FILE)
+    )
+    try:
+      result = await self.session.exec(
+          f"stat -c '%n %s %Y' {files} 2>/dev/null; true", 30
+      )
+    except taskbridge.TaskError:
+      return None
+    return (result.get("output") or "").strip()
+
+  def hard_first_rules(self) -> str:
+    """HARD_FIRST_RULES, with the task's own targets."""
+    hard = self.targets["hard"]
+    return HARD_FIRST_RULES.format(
+        target=(
+            f"The task's grading text states {hard} hard families: the map"
+            f" needs at least {hard} lines, each a family of its own. "
+            if hard
+            else ""
+        ),
+        families=FAMILIES_FILE,
+        script=self.gate_script(),
+        lint_ok=LINT_OK_FILE,
+        sources=SOURCES_RULE if REGISTER_SOURCES else "",
+    )
+
+  async def first_problems(self, names: set[str]) -> list[str]:
+    """e011, beside the check script: the family map against the task's
+    target and the HARD lines printed, and the lint of the register (no model
+    call). Its numbers go into `last_gate` via the caller.
+
+    Args:
+      names: the constraint names of the HARD lines printed, lower case.
+
+    Returns:
+      The problem lines to send back.
+    """
+    paths = sorted({
+        str(c["path"]) for c in self.register
+        if c.get("kind") == "deliverable" and c.get("path")
+    })
+    args = {
+        "root": posixpath.normpath(self.session.workdir), "paths": paths,
+        "families": FAMILIES_FILE, "ok": LINT_OK_FILE,
+        "cache": f"{GATE_DIR}/lint_cache",
+        "corpus": f"{GATE_DIR}/corpus.json",
+    }
+    cap = min(
+        LINT_SEC, int(self.session.limits.get("exec_timeout_sec") or 600)
+    )
+    left = self.session.time_left()
+    if left is not None:
+      cap = min(cap, int(left - self.finish_margin))
+    args["budget_sec"] = max(5, cap - 20)  # the rest: reading the families, the reply
+    problems: list[str] = []
+    found: dict[str, Any] = {}
+    if cap >= GATE_MIN_RUN_SEC and args["root"] != "/":
+      command = (
+          f"python3 - {shlex.quote(json.dumps(args))} <<'PLE_LINT'\n"
+          f"{LINT_SCRIPT}\nPLE_LINT"
+      )
+      try:
+        result = await self.session.exec(command, cap)
+        found = json.loads((result.get("output") or "").strip().splitlines()[-1])
+      except (taskbridge.TaskError, ValueError, IndexError, TypeError) as exc:
+        await self.session.log(f"hard first: lint failed ({str(exc)[:200]})")
+    if not found:  # the lint did not run: nothing is known about the map or the register
+      self.first_found = {"families": "?", "target": self.targets["hard"],
+                          "lint_rows": "?", "lint_wrong": "?", "notes": []}
+      return []
+    families = found.get("families")
+    target = self.targets["hard"]
+    if target and found.get("ok_target"):
+      await self.session.log(
+          f"hard first: target {target} set aside by the model:"
+          f" {str(found['ok_target'])[:200]}"
+      )
+      target = None
+    notes: list[str] = []  # shown to the model, not a reason to refuse
+    if families is None:
+      if target:
+        notes.append(
+            f"- {FAMILIES_FILE} does not exist yet: map the task's {target}"
+            " hard families, one FAMILY line each."
+        )
+      families = []
+    else:
+      if target and len(families) < target:
+        notes.append(
+            f"- {FAMILIES_FILE} maps {len(families)} families, and the task"
+            f" states {target} hard families: find the missing"
+            f" {target - len(families)}, area by area of the grading text,"
+            " record them, check them and map them. (If the task's text"
+            f" means another count, write `target :: <why>` to {LINT_OK_FILE}.)"
+        )
+      for fam in families:
+        lines = [str(x).lower() for x in fam.get("lines") or []]
+        known = [
+            x for x in lines
+            if any(" ".join(x.split()) in n or n in x for n in names)
+        ]
+        if not known:
+          problems.append(
+              f"- family '{fam.get('name')}': no HARD line the script prints"
+              " is named for it."
+          )
+        if fam.get("missing"):
+          problems.append(
+              f"- family '{fam.get('name')}': no register row with "
+              + "; ".join(map(str, fam["missing"][:3]))
+          )
+    problems += [f"- register: {x}" for x in found.get("problems") or []][
+        :LINT_PROBLEMS
+    ]
+    self.first_found = {
+        "families": len(families), "target": target,
+        "lint_rows": found.get("rows", 0), "lint_wrong": found.get("wrong", 0),
+        "notes": notes,
+    }
+    return problems
 
   def gate_time(self) -> bool:
     """Whether more than GATE_STOP_SHARE of the task's time is left (always,
@@ -2824,6 +3511,14 @@ class Agent:
         f"gate {'PASS' if gate['ok'] else 'not passed'}: {self.gate_text(gate)}"
     )
     if gate["ok"]:
+      if gate.get("notes") and not self.count_reminded:
+        self.count_reminded = True
+        await self.session.log("hard first: the family count, reminded once")
+        self.messages.append({
+            "role": "user",
+            "content": COUNT_REMINDER.format(notes="\n".join(gate["notes"])),
+        })
+        return True
       return False
     self.gate_rounds += 1
     self.unsaved_asked = False  # the fix is to be saved, asked again
@@ -2934,6 +3629,11 @@ class Agent:
       checks.append(
           f"Give each of the {hard} hard constraints its HARD line, in every"
           f" case, in {self.gate_script()}."
+      )
+    if self.hard_first and self.targets["hard"]:
+      checks.append(
+          f"The task states {self.targets['hard']} hard families: map each in"
+          f" {FAMILIES_FILE} before you optimise."
       )
     counts = f"{hard} hard constraints" + (
         f", {len(inputs)} inputs" if self.secure else ""

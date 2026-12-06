@@ -48,3 +48,9 @@ env:
   # Hard gate: a requirement sweep of the task's files, the model's hard-constraint check script run by the harness
   # at every saved version and before finishing, the summary sent back while a hard constraint fails (e010).
   HARD_GATE: "1"
+  # Hard first: the task's own grading text sets how many hard families to find; a family map, the register linted
+  # against the task's files, an independent check of the analysis, explicit statements; the objective after (e011).
+  HARD_FIRST: "1"
+  # Register sources (Pravin's design decision): every document a requirement or input value comes from registered,
+  # the standards library included, per-row limits counted literally; inside the hard-first rules (e011).
+  REGISTER_SOURCES: "1"
