@@ -146,6 +146,33 @@ IMPROVE_MIN_SEC = 1800  # an early answer gets "keep improving" with this much t
 # the label of each point the checker lists (the first on a line), counted for
 # the log
 POINT_RE = re.compile(r"^.*?\b(CONFIRMED|UNVERIFIED)\b", re.M)
+# Hard gate (HARD_GATE=1, with CONSTRAINT_REGISTER=1 and DELIVERABLE_CHECK=1;
+# experiment e010). A hard constraint that the model and the checker both
+# believe met is no evidence that it is. So the harness (1) sweeps the task's
+# files once for sentences that may state requirements (no model call) and
+# gives them to the model to record or leave out; (2) has the model write a
+# check script that recomputes every recorded hard constraint in every case from
+# the deliverables themselves and prints a PASS or FAIL line for each, which the
+# harness runs itself at every saved version and before the model may finish;
+# (3) counts a version as good only when that script passes it in full (with
+# ANYTIME_VERSIONS; if none ever does, the one with the fewest problems); (4)
+# sends the summary back while a hard constraint fails, is unchecked or has no
+# line and more than GATE_STOP_SHARE of the time is left; (5) takes a checker's
+# PASS that rests on unverified points, or that it was made to give, as no
+# proof: the points go back to the model to settle by computation.
+HARD_GATE = os.environ.get("HARD_GATE", "") == "1"
+GATE_DIR = "/tmp/ple-gate"  # in the task container, outside the deliverables
+GATE_STOP_SHARE = 0.15
+MAX_GATE_ROUNDS = 8  # summaries the gate sends back, at most
+MAX_UNVERIFIED_ROUNDS = 2  # checker passes sent back for their unverified points
+GATE_RUN_SEC = 300  # the check script's time limit
+SWEEP_SEC = 180  # at most, and at most SWEEP_SHARE of the task's time
+SWEEP_SHARE = 0.05
+GATE_MIN_RUN_SEC = 10  # with less time for the check script, it is not run
+SWEEP_SHOW_CHARS = 8000  # of the sweep, in the conversation; all of it in its file
+GATE_PROBLEMS = 40  # problem lines sent back, at most
+HARD_LINE_RE = re.compile(r"^[ \t]*HARD[ \t]*\|(.+)\|[ \t]*(PASS|FAIL)(?:ED)?\b.*$", re.I | re.M)
+UNCHECKED_LINE_RE = re.compile(r"^[ \t]*UNCHECKED[ \t]*\|.*$", re.I | re.M)
 # Deliverable contract (DELIVERABLE_CHECK=1): the model records each deliverable
 # with its path (record_constraints, kind "deliverable"). Without a model call,
 # the harness checks that each one exists, is not empty and opens in its
@@ -215,6 +242,96 @@ print(json.dumps({"checked": [{"path": p, "problem": problem(p)} for p in args["
 # root, relative, repeated or nested paths. A restore unpacks into a staging
 # folder, moves the files in place aside, moves the version in, and deletes
 # the old files only then: on any error the files in place come back.
+# e010: runs in the task container with its python3 (standard library only).
+# Input: JSON {root, out, show, budget_sec}. Writes every sentence under root
+# that may state a requirement to `out` ("file:line: text"); prints one JSON
+# line: files read, files it could not read, sentences found, the head to show.
+SWEEP_SCRIPT = r"""
+import html, json, os, re, shutil, subprocess, sys, time, zipfile
+a = json.loads(sys.argv[1])
+started = time.time()
+KEY = re.compile(
+    r"\b(shall|must|required|requirements?|not exceed|exceed|maximum|minimum|max\.|min\.|at least|at most|"
+    r"no more than|no less than|not less than|not more than|limits?|limited|allowable|permissible|permitted|"
+    r"criteria|criterion|acceptance|accept|tolerance|comply|compliance|governs?|design basis|capacity|rating)\b"
+    r"|[≤≥]|<=|>=", re.I)
+TEXT = (".md", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".tex", ".rst", ".html", ".htm",
+        ".xml", ".ini", ".cfg", ".log", ".py", ".m")
+OFFICE = (".docx", ".xlsx", ".xlsm", ".pptx")
+SKIP = {".git", "node_modules", "__pycache__", ".venv", "venv", ".cache", "tests", "solution", "solutions"}
+def xml_text(data):
+  data = re.sub(r"<w:tab/>|</c>", " | ", data)
+  data = re.sub(r"</w:p>|</a:p>|<w:br/>|</si>|</row>", "\n", data)
+  return html.unescape(re.sub(r"<[^>]+>", "", data))
+def office(path):
+  with zipfile.ZipFile(path) as z:
+    names = z.namelist()
+    if path.endswith(".docx"):
+      parts = [n for n in names if re.match(r"word/(document|header\d*|footer\d*|footnotes|endnotes|comments)\.xml$", n)]
+    elif path.endswith(".pptx"):
+      parts = sorted(n for n in names if re.match(r"ppt/(slides/slide|notesSlides/notesSlide)\d+\.xml$", n))
+    else:
+      parts = [n for n in names if n == "xl/sharedStrings.xml" or re.match(r"xl/(comments\d*|worksheets/sheet\d+)\.xml$", n)]
+    return "\n".join(xml_text(z.read(n).decode("utf-8", "replace")) for n in parts)
+def remaining():
+  return a["budget_sec"] - (time.time() - started)
+def pdf(path):
+  tool = shutil.which("pdftotext")
+  if not tool:
+    return None
+  wait = max(1, min(60, remaining()))
+  return subprocess.run([tool, "-layout", path, "-"], capture_output=True, timeout=wait).stdout.decode("utf-8", "replace")
+seen, hits, read, unread, spent = set(), [], 0, [], False
+for folder, dirs, names in os.walk(a["root"]):
+  dirs[:] = [] if spent else sorted(d for d in dirs if d.lower() not in SKIP and not d.startswith("."))
+  for name in sorted(names):
+    if spent or remaining() <= 0:
+      if not spent:
+        unread.append("(the sweep's time budget was spent: the rest of the files)")
+      spent, dirs[:] = True, []
+      break
+    path = os.path.join(folder, name)
+    low = name.lower()
+    try:
+      size = os.path.getsize(path)
+      if low.endswith(TEXT) and size <= 5 * 2**20:
+        text = open(path, encoding="utf-8", errors="replace").read()
+      elif low.endswith(OFFICE) and size <= 50 * 2**20:
+        text = office(path)
+      elif low.endswith(".pdf") and size <= 50 * 2**20:
+        text = pdf(path)
+        if text is None:
+          unread.append(os.path.relpath(path, a["root"]) + " (no pdftotext)")
+          continue
+      else:
+        continue
+    except Exception as exc:
+      unread.append(f"{os.path.relpath(path, a['root'])} ({type(exc).__name__})")
+      continue
+    read += 1
+    rel = os.path.relpath(path, a["root"])
+    for n, line in enumerate(text.splitlines(), 1):
+      for part in re.split(r"(?<=[.;])\s+(?=[A-Z(])", line):
+        part = " ".join(part.split())
+        if not 12 <= len(part) <= 400 or not KEY.search(part):
+          continue
+        key = part.lower()
+        if key in seen:
+          continue
+        seen.add(key)
+        hits.append(f"{rel}:{n}: {part}")
+os.makedirs(os.path.dirname(a["out"]), exist_ok=True)
+with open(a["out"], "w", encoding="utf-8") as f:
+  f.write("\n".join(hits) + "\n")
+head, size = [], 0
+for h in hits:
+  if size + len(h) + 1 > a["show"]:
+    break
+  head.append(h)
+  size += len(h) + 1
+print(json.dumps({"read": read, "unread": unread[:20], "found": len(hits), "shown": len(head), "head": "\n".join(head)}))
+"""
+
 VERSION_SCRIPT = r"""
 import hashlib, json, os, shutil, sys, tarfile
 args = json.loads(sys.argv[1])
@@ -545,6 +662,48 @@ Write them now, at exactly these paths and in their formats; then answer with yo
 EARLY_REMINDER = """[Over a third of the time has passed, and these deliverables are not ready:
 {problems}
 Write a first complete version of each now, then improve it: the files are what is graded.]"""
+
+HARD_GATE_RULES = """
+- The harness has swept the task's files for sentences that may state requirements: you get the first of them \
+after the task, and all of them are in {requirements}. Go through them and record every hard constraint they set \
+with record_constraints; leave out what does not bind your deliverables. Not every hard constraint says shall or \
+must: read the tables, criteria and notes too.
+- Write a check script at {script} and keep it current. Run with python3 from {workdir}, it reads your deliverables \
+themselves (the graded files, not your notes or working results), recomputes every recorded hard constraint in every \
+case the task defines, and prints one line for each constraint and case:
+  HARD | <constraint> | <case> | value=<value and unit> | limit=<limit and unit> | PASS
+with FAIL instead of PASS when it does not hold. PASS needs a margin: at most 97 % of a maximum and at least 103 % of \
+a minimum, unless the task sets an exact value or its own tolerance. A constraint it cannot compute from the \
+deliverables prints UNCHECKED | <constraint> | <why>. Use only what python3 in the container has, and write no \
+file from it: it only reads and prints.
+- The harness runs the script itself, at every save_version and when you answer with your summary. A version is good \
+only when every line is PASS and every recorded hard constraint has a line; while one fails, is unchecked or has no \
+line and time is left, your summary comes back with the lines to fix."""
+
+SWEEP_NOTE = """
+
+[Requirement sweep by the harness (no model): {found} sentences in {read} files may state requirements; the first \
+{shown} follow, all of them are in {requirements}.{unread} Record the hard constraints among them with \
+record_constraints.
+{head}]"""
+
+GATE_REQUEST = """The hard-constraint check ({script}) does not pass yet, so the design is not done:
+{problems}
+Fix the design (or the script, where it reads or computes something wrong; never by loosening a limit) until every \
+recorded hard constraint prints PASS with its margin in every case. Save the passing version with save_version, then \
+answer with your summary. About {minutes} minutes are left."""
+
+UNVERIFIED_REQUEST = """The independent check confirmed no problem, but it could not verify these points:
+{points}
+An unverified hard constraint is not shown to hold. Settle each by computation: give it its line in {script} (or \
+correct the script), fix the design if a line fails, save the passing version with save_version, and answer with \
+your summary again."""
+
+GATE_CHECK_NOTE = """
+
+# The engineer's own hard-constraint check ({script}), as it printed now
+{output}
+It is the engineer's route: recompute the governing margins by your own, and look for hard constraints it misses."""
 
 CHECKER = """You independently check an engineer's deliverables in a Linux container: bash starts in {workdir} and \
 read_file reads files. The container has no internet access. Do not change, create or delete any file: only read and \
@@ -1423,6 +1582,11 @@ class Agent:
     self.early_checked = False
     self.early_polled = 0.0
     self.started = time.time()
+    # e010: the hard gate
+    self.gate = HARD_GATE and CONSTRAINT_REGISTER and DELIVERABLE_CHECK
+    self.gate_rounds = 0
+    self.unverified_rounds = 0
+    self.last_gate: dict[str, Any] | None = None
 
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
@@ -1465,10 +1629,23 @@ class Agent:
                     if self.anytime
                     and (self.total_time or 0) >= FINISH_PHASE_MIN_TASK_SEC
                     else ""
+                )
+                + (
+                    HARD_GATE_RULES.format(
+                        requirements=f"{GATE_DIR}/requirements.txt",
+                        script=self.gate_script(),
+                        workdir=self.session.workdir,
+                    )
+                    if self.gate
+                    else ""
                 ),
             ),
         },
-        {"role": "user", "content": self.session.instruction},
+        {
+            "role": "user",
+            "content": self.session.instruction
+            + (await self.sweep() if self.gate else ""),
+        },
     ]
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
@@ -1648,6 +1825,8 @@ class Agent:
     """
     if DELIVERABLE_CHECK and await self.repair_deliverables():
       return True
+    if self.gate and await self.gate_before_finishing():
+      return True
     if self.anytime and await self.versions_before_finishing():
       return True
     return CONSTRAINT_REGISTER and await self.check()
@@ -1685,24 +1864,64 @@ class Agent:
     marks = {"PASS": ", checked", "FAIL": ", failed the check", "": ""}
     return ", ".join(
         f"v{v['n']}{objective_text(v)}{marks[v['verdict']]}"
+        + (
+            (", hard check passed" if v["gate"] else ", hard check not passed")
+            if "gate" in v
+            else ""
+        )
         for v in self.versions
     )
 
+  def gate_passed(self, version: dict[str, Any]) -> bool:
+    """e010: whether its hard check passed in full, with as many hard
+    constraints recorded as now (a register that grew makes it stale)."""
+    hard = sum(1 for c in self.register if c.get("kind") in ("hard", ""))
+    return bool(version.get("gate")) and version.get("gate_recorded", 0) >= hard
+
   def good_version(self) -> dict[str, Any] | None:
-    """The last saved version that no check failed."""
-    return next(
-        (v for v in reversed(self.versions)
-         if v["verdict"] != "FAIL" and v["archive"]),
-        None,
-    )
+    """The last saved version that no check failed; with the hard gate (e010),
+    the last one its hard check passes in full; while none does, the one with
+    the fewest problems among those its script ran on (the later on a tie);
+    while the script has run on none, the last one."""
+    usable = [
+        v for v in self.versions if v["verdict"] != "FAIL" and v["archive"]
+    ]
+    if not usable:
+      return None
+    if self.gate:
+      passing = [v for v in usable if self.gate_passed(v)]
+      if passing:
+        return passing[-1]
+      ranked = [v for v in usable if v.get("gate_ranked")]
+      if ranked:
+        return min(reversed(ranked), key=lambda v: v.get("gate_problems", 0))
+    return usable[-1]
 
   def target(self) -> dict[str, Any] | None:
     """The version the deliverables are to be: the one they were last set to
     (the model may go back to an earlier one on purpose), unless a check
-    failed it; then the last good one."""
-    if self.base and self.base["verdict"] != "FAIL" and self.base["archive"]:
-      return self.base
-    return self.good_version()
+    failed it, or (e010) the hard gate prefers another; then the last good
+    one."""
+    good = self.good_version()
+    base = self.base
+    if base and base["verdict"] != "FAIL" and base["archive"]:
+      if (
+          not self.gate
+          or not good
+          or self.gate_passed(base)
+          or (
+              not self.gate_passed(good)
+              and (
+                  not good.get("gate_ranked")
+                  or (
+                      base.get("gate_ranked")
+                      and base["gate_problems"] <= good["gate_problems"]
+                  )
+              )
+          )
+      ):
+        return base
+    return good
 
   async def versions_exec(
       self,
@@ -1749,6 +1968,9 @@ class Agent:
     Returns:
       The new version, or why none was kept.
     """
+    # e010: the version's own hard check, before the copy (the script must not
+    # change the deliverables, but if it does, the copy holds what it left)
+    gate = await self.hard_check() if self.gate else None
     archive = f"{VERSIONS_DIR}/v{len(self.versions) + 1}.tar"
     # the disk: besides the new copy, keep only the last good and the last
     # checked version's
@@ -1775,11 +1997,22 @@ class Agent:
         "objective": str(objective or "").strip()[:80],
         "note": str(note or "").strip()[:200], "verdict": verdict,
     }
+    if gate is not None:
+      version.update(
+          gate=gate["ok"], gate_ranked=gate["ranked"],
+          gate_problems=gate["score"], gate_recorded=gate["recorded"],
+      )
     self.versions.append(version)
     self.base = version
     await self.session.log(
         f"versions: v{version['n']} saved{objective_text(version)}"
         + (" (checked)" if verdict == "PASS" else "")
+        + (
+            f"; gate {'PASS' if version['gate'] else 'not passed'}:"
+            f" {self.gate_text(self.last_gate)}"
+            if self.gate and self.last_gate
+            else ""
+        )
     )
     return version
 
@@ -1818,8 +2051,19 @@ class Agent:
     version = await self.keep_version(paths, note, objective, "")
     if isinstance(version, str):
       return f"Not saved: {version}."
+    gate = ""
+    if self.gate and self.last_gate:
+      gate = (
+          f" Hard check ({self.gate_script()}): {self.gate_text(self.last_gate)}."
+          + (
+              " Every hard constraint passes: this is a good version."
+              if version.get("gate")
+              else " It is not a good version until the check passes in full:"
+              "\n" + "\n".join(self.last_gate["problems"][:GATE_PROBLEMS])
+          )
+      )
     return (
-        f"Version {version['n']} saved{objective_text(version)}. The graded"
+        f"Version {version['n']} saved{objective_text(version)}.{gate} The graded"
         " files are always a saved version: deliverables that differ from your"
         " last good saved version at the end are put back to it. Save each"
         " further improvement once it is complete and checked. Saved versions:"
@@ -2183,6 +2427,9 @@ class Agent:
     what it confirms before optimising further. Its points go into the last
     tool result, with the time left after it."""
     self.early_checked = True
+    if self.gate:  # e010: the checker sees the engineer's own check as it is now
+      gate = await self.hard_check()
+      await self.session.log(f"gate: mid-task, {self.gate_text(gate)}")
     started = time.monotonic()
     report, turns, forced = await self.checker_report(
         EARLY_SUMMARY, margin=self.early_reserve()
@@ -2201,11 +2448,17 @@ class Agent:
         note = note[:-1] + SAVE_HINT + "]"
     else:
       await self.session.log(f"early check: PASS{detail}")
-      await self.note_verdict(True)
+      if not (self.gate and forced):  # e010: a verdict it was made to give proves nothing
+        await self.note_verdict(True)
       after = report[list(VERDICT_RE.finditer(report))[-1].end():].strip()
       note = EARLY_PASS_NOTE.format(
           points=f" What it could not verify:\n{clip(after, 3000)}" if after else ""
       )
+      if self.gate and (after or forced):
+        note = note[:-1] + (
+            " An unverified hard constraint is not shown to hold: settle each"
+            f" point by computation, with its line in {self.gate_script()}.]"
+        )
     left = self.session.time_left()
     if left is not None:  # the check took time: the note before it is stale
       note += f"\n[{int(left // 60)} minutes left]"
@@ -2239,8 +2492,9 @@ class Agent:
       return False
     if not issues:
       await self.session.log(f"check {self.check_rounds}: PASS{detail}")
-      await self.note_verdict(True)
-      return False
+      if not (self.gate and forced):  # e010: a verdict it was made to give proves nothing
+        await self.note_verdict(True)
+      return self.gate and self.send_unverified(report, forced)
     await self.session.log(
         f"check {self.check_rounds}: FAIL{detail} {issues[:300]}"
     )
@@ -2296,6 +2550,13 @@ class Agent:
                 instruction=self.session.instruction,
                 register=self.register_text() or NO_REGISTER,
                 summary=summary or self.session.final_message,
+            )
+            + (
+                GATE_CHECK_NOTE.format(
+                    script=self.gate_script(), output=self.last_gate["output"]
+                )
+                if self.gate and self.last_gate and self.last_gate["output"]
+                else ""
             ),
         },
     ]
@@ -2375,6 +2636,237 @@ class Agent:
     )
     return f" ({'; '.join(parts)})"
 
+  # e010: the hard gate
+
+  @staticmethod
+  def gate_script() -> str:
+    """The model's hard-constraint check script, in the task container."""
+    return f"{GATE_DIR}/hard_check.py"
+
+  async def sweep(self) -> str:
+    """Sweeps the task's files once for sentences that may state requirements
+    (SWEEP_SCRIPT, no model call).
+
+    Returns:
+      The note for the end of the task's message, or `""` without one.
+    """
+    workdir = posixpath.normpath(self.session.workdir)
+    if workdir == "/":
+      await self.session.log("gate: no sweep (the working directory is /)")
+      return ""
+    args = {
+        "root": workdir, "out": f"{GATE_DIR}/requirements.txt",
+        "show": SWEEP_SHOW_CHARS,
+    }
+    limit = SWEEP_SEC
+    if self.total_time:
+      limit = min(limit, max(30, int(SWEEP_SHARE * self.total_time)))
+    args["budget_sec"] = max(10, limit - 20)  # the rest: writing the file, the reply
+    command = (
+        f"python3 - {shlex.quote(json.dumps(args))} <<'PLE_SWEEP'\n"
+        f"{SWEEP_SCRIPT}\nPLE_SWEEP"
+    )
+    try:
+      result = await self.session.exec(command, limit)
+      report = json.loads(result["output"].strip().splitlines()[-1])
+      found, head = int(report["found"]), str(report["head"])
+    except (taskbridge.TaskError, ValueError, IndexError, KeyError,
+            TypeError) as exc:
+      await self.session.log(f"gate: sweep failed ({str(exc)[:200]})")
+      return ""
+    await self.session.log(
+        f"gate: sweep, {found} sentences in {report.get('read')} files"
+        + (f", not read: {report['unread']}"[:300] if report.get("unread") else "")
+    )
+    if not found:
+      return ""
+    unread = report.get("unread") or []
+    return SWEEP_NOTE.format(
+        found=found, read=report.get("read"), shown=report.get("shown"),
+        requirements=args["out"], head=head,
+        unread=(
+            f" Not read (open them yourself): {', '.join(map(str, unread))}."
+            if unread
+            else ""
+        ),
+    )
+
+  async def hard_check(self) -> dict[str, Any]:
+    """Runs the model's check script in the task container (no model call).
+
+    Returns:
+      `ok` (every line PASS, none unchecked, every recorded hard constraint
+      covered), the counts, the `problems` to send back and the `output`; also
+      kept as `last_gate`.
+    """
+    hard = sum(1 for c in self.register if c.get("kind") in ("hard", ""))
+    script = shlex.quote(self.gate_script())
+    # it must read the deliverables: their names (or their folders') appear
+    # in it, or its lines are not taken as a check of them
+    names = sorted({
+        posixpath.basename(posixpath.normpath(str(c["path"])))
+        for c in self.register
+        if c.get("kind") == "deliverable" and c.get("path")
+    } - {"", ".", "/"})
+    reads = (
+        "if grep -qF "
+        + " ".join(f"-e {shlex.quote(n)}" for n in names)
+        + f" {script}; then :; else echo PLE_GATE_UNREAD; fi; "
+        if names
+        else ""
+    )
+    command = (
+        f"if [ ! -f {script} ]; then echo PLE_GATE_MISSING; exit 3; fi; "
+        f"{reads}python3 {script}"
+    )
+    # ranked: the script ran and printed HARD lines, so that its score (FAIL and
+    # UNCHECKED lines, and recorded hard constraints without a line) compares
+    # versions; skipped: no time left to run it
+    gate = {
+        "ok": False, "pass": 0, "fail": 0, "unchecked": 0, "covered": 0,
+        "recorded": hard, "problems": [], "output": "", "ranked": False,
+        "score": 0, "skipped": False,
+    }
+    cap = min(
+        GATE_RUN_SEC, int(self.session.limits.get("exec_timeout_sec") or 600)
+    )
+    left = self.session.time_left()
+    if left is not None:
+      cap = min(cap, int(left - self.finish_margin))
+    if cap < GATE_MIN_RUN_SEC:
+      gate["skipped"] = True
+      gate["problems"].append("- no time left to run the script.")
+      self.last_gate = gate
+      return gate
+    try:
+      result = await self.session.exec(command, cap)
+    except taskbridge.TaskError as exc:
+      gate["problems"].append(f"- the script could not be run: {str(exc)[:300]}")
+      self.last_gate = gate
+      return gate
+    output = result.get("output") or ""
+    if "PLE_GATE_MISSING" in output:
+      gate["problems"].append(
+          f"- {self.gate_script()} does not exist yet: write it (one HARD line"
+          " for each hard constraint in each case)."
+      )
+      self.last_gate = gate
+      return gate
+    lines = list(HARD_LINE_RE.finditer(output))
+    fails = [m.group(0).strip() for m in lines if m.group(2).upper() == "FAIL"]
+    unchecked = [m.group(0).strip() for m in UNCHECKED_LINE_RE.finditer(output)]
+    names = {
+        " ".join(m.group(1).split("|")[0].split()).lower() for m in lines
+    }
+    gate.update(
+        **{"pass": len(lines) - len(fails), "fail": len(fails),
+           "unchecked": len(unchecked), "covered": len(names)},
+        output=clip(output, 6000),
+    )
+    problems = [f"- {line}" for line in fails + unchecked]
+    unread = "PLE_GATE_UNREAD" in output
+    if unread:
+      problems.append(
+          "- the script names none of the recorded deliverables: it must open"
+          " them and compute each value from them, not print fixed lines."
+      )
+    if result.get("exit_code") or result.get("timed_out"):
+      problems.append(
+          f"- the script ended with exit code {result.get('exit_code')}"
+          + (" (timed out)" if result.get("timed_out") else "")
+          + f": {output.strip()[-1500:]}"
+      )
+    if not lines:
+      problems.append("- the script printed no HARD line.")
+    elif len(names) < hard:
+      problems.append(
+          f"- it has lines for {len(names)} constraints, but {hard} hard"
+          " constraints are recorded: give each its line."
+      )
+    gate["problems"] = problems
+    gate["ok"] = not problems
+    crashed = bool(result.get("exit_code") or result.get("timed_out"))
+    gate["ranked"] = bool(lines) and not crashed and not unread
+    gate["score"] = len(fails) + len(unchecked) + max(0, hard - len(names))
+    self.last_gate = gate
+    return gate
+
+  @staticmethod
+  def gate_text(gate: dict[str, Any]) -> str:
+    """One line on a hard check, for the log and the notes."""
+    return (
+        f"{gate['pass']} PASS, {gate['fail']} FAIL, {gate['unchecked']}"
+        f" UNCHECKED, {gate['covered']} of {gate['recorded']} recorded hard"
+        " constraints with a line"
+    )
+
+  def gate_time(self) -> bool:
+    """Whether more than GATE_STOP_SHARE of the task's time is left (always,
+    untimed), and the harness has not asked for the summary itself."""
+    left = self.session.time_left()
+    if self.forced:
+      return False
+    return left is None or not self.total_time or (
+        left > GATE_STOP_SHARE * self.total_time + self.finish_margin
+    )
+
+  async def gate_before_finishing(self) -> bool:
+    """Sends the summary back while the hard check does not pass, with its
+    problems, as long as time is left for fixing them.
+
+    Returns:
+      `True` if the model has something to fix first.
+    """
+    if self.gate_rounds >= MAX_GATE_ROUNDS or not self.gate_time():
+      return False
+    gate = await self.hard_check()
+    await self.session.log(
+        f"gate {'PASS' if gate['ok'] else 'not passed'}: {self.gate_text(gate)}"
+    )
+    if gate["ok"]:
+      return False
+    self.gate_rounds += 1
+    self.unsaved_asked = False  # the fix is to be saved, asked again
+    left = self.session.time_left()
+    self.messages.append({
+        "role": "user",
+        "content": GATE_REQUEST.format(
+            script=self.gate_script(),
+            problems="\n".join(gate["problems"][:GATE_PROBLEMS]),
+            minutes=int(left // 60) if left is not None else "many",
+        ),
+    })
+    return True
+
+  def send_unverified(self, report: str | None, forced: bool) -> bool:
+    """After a checker PASS: its unverified points (or a verdict it was made to
+    give) go back to the model to settle by computation, while time is left.
+
+    Returns:
+      `True` if they were sent.
+    """
+    if not report or self.unverified_rounds >= MAX_UNVERIFIED_ROUNDS:
+      return False
+    found = list(VERDICT_RE.finditer(report))
+    after = report[found[-1].end():].strip() if found else ""
+    if "UNVERIFIED" not in after.upper() and not forced:
+      return False
+    if not self.gate_time():
+      return False
+    self.unverified_rounds += 1
+    self.unsaved_asked = False
+    points = clip(after, 4000) if after else (
+        "(the check ran out of turns before it could verify the hard"
+        " constraints)"
+    )
+    self.messages.append({
+        "role": "user",
+        "content": UNVERIFIED_REQUEST.format(
+            points=points, script=self.gate_script()
+        ),
+    })
+    return True
+
   async def record_constraints(self, constraints: list[Any]) -> str:
     """Keeps the model's constraint register (the record_constraints tool)."""
     if not isinstance(constraints, list):
@@ -2437,6 +2929,11 @@ class Agent:
           "Objective recorded: if the task asks for the best design or"
           " selection, formulate it in one script and search every option"
           " the documents allow before you choose, then validate the choice."
+      )
+    if self.gate:
+      checks.append(
+          f"Give each of the {hard} hard constraints its HARD line, in every"
+          f" case, in {self.gate_script()}."
       )
     counts = f"{hard} hard constraints" + (
         f", {len(inputs)} inputs" if self.secure else ""
