@@ -3387,8 +3387,12 @@ class Agent:
       )
     low, high = GATE_MAX_PCT / 100, GATE_MIN_PCT / 100
     for m in lines:
-      if m.group(2).upper() != "PASS" or EXACT_RE.search(m.group(0)):
-        continue
+      if (
+          m.group(2).upper() != "PASS"
+          or EXACT_RE.search(m.group(0))
+          or INDEPENDENT_RE.match(m.group(1).split("|")[0])
+      ):
+        continue  # a balance or example line agrees by design
       value, limit = VALUE_RE.search(m.group(0)), LIMIT_RE.search(m.group(0))
       if not value or not limit:
         continue
