@@ -38,7 +38,7 @@ import shlex
 import sys
 import time
 import types
-from typing import Any
+from typing import Any, Sequence
 
 import openai
 import taskbridge
@@ -200,7 +200,10 @@ INDEPENDENT_RE = re.compile(r"^\s*(?:balance|example|independent)\b", re.I)  # a
 INDEPENDENT_NA_RE = re.compile(r"^[ \t]*INDEPENDENT[ \t]*\|[ \t]*n/?a[ \t]*\|[ \t]*\S", re.I | re.M)
 VALUE_RE = re.compile(r"\bvalue\s*=\s*([-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?)", re.I)
 LIMIT_RE = re.compile(r"\blimit\s*=\s*([-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?)", re.I)
-EXACT_RE = re.compile(r"\b(?:exact|tolerance|equal|equals)\b", re.I)
+TOLERANCE_RE = re.compile(r"^[ \t]*TOLERANCE[ \t]*\|[ \t]*(\d+(?:\.\d+)?)[ \t]*%", re.I | re.M)
+TOLERANCE_NONE_RE = re.compile(r"^[ \t]*TOLERANCE[ \t]*\|[ \t]*none[ \t]*\|[ \t]*\S", re.I | re.M)
+TOLERANCE_CAP_PCT = 15.0  # a stated tolerance widens the margin up to this
+EXACT_RE = re.compile(r"\bexact\b", re.I)  # only `exact` exempts a line from the margin
 _UNITS = ("one two three four five six seven eight nine ten eleven twelve thirteen"
           " fourteen fifteen sixteen seventeen eighteen nineteen").split()
 _TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
@@ -340,6 +343,10 @@ KEY = re.compile(
     r"no more than|no less than|not less than|not more than|limits?|limited|allowable|permissible|permitted|"
     r"criteria|criterion|acceptance|accept|tolerance|comply|compliance|governs?|design basis|capacity|rating)\b"
     r"|[≤≥]|<=|>=", re.I)
+# a percentage with words of agreement: a tolerance between reported values and a check or re-analysis
+AGREE = re.compile(r"re-?analy|independent (?:check|analysis|model|review)|\bagree|discrepan|deviat|\bdiffer|"
+                   r"reconcil|tolerance", re.I)
+PCT = re.compile(r"\d+(?:\.\d+)?\s*(?:%|percent\b|per cent\b)", re.I)
 TEXT = (".md", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".tex", ".rst", ".html", ".htm",
         ".xml", ".ini", ".cfg", ".log", ".py", ".m")
 OFFICE = (".docx", ".xlsx", ".xlsm", ".pptx")
@@ -377,7 +384,7 @@ if a.get("corpus"):  # the task's own files, before the model writes any (e011's
   os.makedirs(os.path.dirname(a["corpus"]), exist_ok=True)
   with open(a["corpus"], "w", encoding="utf-8") as f:
     json.dump(listed, f)
-seen, hits, read, unread, spent = set(), [], 0, [], False
+seen, hits, tols, read, unread, spent = set(), [], [], 0, [], False
 for folder, dirs, names in os.walk(a["root"]):
   dirs[:] = [] if spent else sorted(d for d in dirs if d.lower() not in SKIP and not d.startswith("."))
   for name in sorted(names):
@@ -409,7 +416,11 @@ for folder, dirs, names in os.walk(a["root"]):
     for n, line in enumerate(text.splitlines(), 1):
       for part in re.split(r"(?<=[.;])\s+(?=[A-Z(])", line):
         part = " ".join(part.split())
-        if not 12 <= len(part) <= 400 or not KEY.search(part):
+        if not 12 <= len(part) <= 400:
+          continue
+        if AGREE.search(part) and PCT.search(part) and len(tols) < 50:  # with or without a KEY word
+          tols.append(f"{rel}:{n}: {part}")
+        if not KEY.search(part):
           continue
         key = part.lower()
         if key in seen:
@@ -425,7 +436,8 @@ for h in hits:
     break
   head.append(h)
   size += len(h) + 1
-print(json.dumps({"read": read, "unread": unread[:20], "found": len(hits), "shown": len(head), "head": "\n".join(head)}))
+print(json.dumps({"read": read, "unread": unread[:20], "found": len(hits), "shown": len(head), "head": "\n".join(head),
+                  "tolerances": tols[:8]}))
 """
 
 # e011: lints the model's requirement register against the task's own files
@@ -1134,8 +1146,9 @@ such check its HARD line, named for what it is: `HARD | balance: <what> | ...` o
 The harness refuses to finish without at least one; where none can apply (a memo, a review), print \
 `INDEPENDENT | n/a | <why>` instead.
 - Margins from the task's own documents: where they state how closely reported values must agree with a check or a \
-re-analysis (a tolerance), find it, record it, and keep each hard check's margin wider than that tolerance, so that a \
-re-analysis by another method still finds every limit met.
+re-analysis (a tolerance), print it from {script} as `TOLERANCE | <pct> % | <document clause> | <what must agree>`. \
+The harness then requires every hard check's margin to be wider than the largest such tolerance, so that a \
+re-analysis by another method still finds every limit met; where none is stated, print `TOLERANCE | none | <why>`.
 - State every claim explicitly, traceably and unambiguously: one sentence per finding with its value and its \
 source; numbers in their plainest form, in the source's own units, no formulas inside prose. Whoever reads it next, \
 code or an engineer, must not have to infer anything.
@@ -2067,6 +2080,7 @@ class Agent:
     # e011: hard first, with the task's own grading targets
     self.hard_first = self.gate and HARD_FIRST
     self.first_found: dict[str, Any] = {}
+    self.tolerance_hints: list[str] = []  # sweep: sentences with a tolerance
     self.count_reminded = False
     self.targets: dict[str, Any] = {
         "hard": None, "families": None, "section": "",
@@ -3223,6 +3237,12 @@ class Agent:
         f"gate: sweep, {found} sentences in {report.get('read')} files"
         + (f", not read: {report['unread']}"[:300] if report.get("unread") else "")
     )
+    self.tolerance_hints = [str(t)[:300] for t in report.get("tolerances") or []]
+    if self.tolerance_hints:
+      await self.session.log(
+          f"gate: {len(self.tolerance_hints)} sentences may state an agreement"
+          " tolerance"
+      )
     if not found:
       return ""
     unread = report.get("unread") or []
@@ -3331,7 +3351,7 @@ class Agent:
     extra = 0
     if self.hard_first:
       first = await self.first_problems(names)
-      first += self.enforced_problems(lines, output)
+      first += self.enforced_problems(lines, output, self.tolerance_hints)
       problems += first
       extra = len(first)
       gate.update(self.first_found)
@@ -3363,14 +3383,21 @@ class Agent:
     )
 
   @staticmethod
-  def enforced_problems(lines: list[Any], output: str) -> list[str]:
+  def enforced_problems(
+      lines: list[Any], output: str, hints: Sequence[str] = ()
+  ) -> list[str]:
     """e011, read from the script's own lines (no model): at least one
     independent check (a balance or an example line, or a reasoned n/a), and
-    PASS lines whose value is within the margin of their limit.
+    PASS lines whose value is within the margin of their limit. The margin is
+    3 %, or the largest agreement tolerance the script states (`TOLERANCE |
+    7.5 % | ...`, up to TOLERANCE_CAP_PCT): a re-analysis within the documents'
+    tolerance must still find the limit met.
 
     Args:
       lines: the HARD_LINE_RE matches.
       output: the script's output.
+      hints: sweep sentences that may state such a tolerance; with any, the
+        script must state one or `TOLERANCE | none | <why>`.
 
     Returns:
       The problem lines.
@@ -3385,7 +3412,20 @@ class Agent:
           " example: <which> | ...` (an example with a known result,"
           " reproduced), or print `INDEPENDENT | n/a | <why none applies>`."
       )
-    low, high = GATE_MAX_PCT / 100, GATE_MIN_PCT / 100
+    stated = [float(t) for t in TOLERANCE_RE.findall(output)]
+    if lines and hints and not stated and not TOLERANCE_NONE_RE.search(output):
+      problems.append(
+          "- the task's documents may state how closely reported values must"
+          " agree with a check or a re-analysis: "
+          + " / ".join(h[:200] for h in hints[:3])
+          + ". Print `TOLERANCE | <pct> % | <document clause> | <what must"
+          " agree>` for each such tolerance (the margin of every hard check"
+          " then widens to the largest), or `TOLERANCE | none | <why none"
+          " applies>`."
+      )
+    tolerance = min(max(stated, default=0.0), TOLERANCE_CAP_PCT)
+    margin = max(100 - GATE_MAX_PCT, tolerance)
+    low, high = 1 - margin / 100, 1 + margin / 100
     for m in lines:
       if (
           m.group(2).upper() != "PASS"
@@ -3399,13 +3439,21 @@ class Agent:
       v, lim = float(value.group(1)), float(limit.group(1))
       if v <= 0 or lim <= 0:
         continue
-      if low < v / lim < high:
+      ratio = v / lim
+      if low < ratio < high or (tolerance > 100 - GATE_MAX_PCT and (
+          ratio == low or ratio == high)):
+        why = (
+            f"the {tolerance:g} % agreement tolerance the script states"
+            if tolerance > 100 - GATE_MAX_PCT
+            else f"{100 - GATE_MAX_PCT} %"
+        )
         problems.append(
             f"- margin: {m.group(0).strip()[:200]}: the value is within"
-            f" {round(100 - GATE_MAX_PCT)} % of its limit, so it is not a PASS"
-            f" (at most {GATE_MAX_PCT} % of a maximum, at least"
-            f" {GATE_MIN_PCT} % of a minimum; mark an exact value or a stated"
-            " tolerance with `exact` or `tolerance` in the line)."
+            f" {margin:g} % of its limit ({why}), so it is not a PASS: a"
+            " re-analysis within that tolerance could find it broken (keep"
+            f" at most {100 - margin:g} % of a maximum, at least"
+            f" {100 + margin:g} % of a minimum; mark an exact value with"
+            " `exact` in the line)."
         )
     return problems[:GATE_PROBLEMS]
 
