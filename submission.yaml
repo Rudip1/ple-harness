@@ -54,3 +54,22 @@ env:
   # Register sources (Pravin's design decision): every document a requirement or input value comes from registered,
   # the standards library included, per-row limits counted literally; inside the hard-first rules (e011).
   REGISTER_SOURCES: "1"
+  # v5 (e013): the rules from the learn-set analysis, each its own flag, all inside HARD_FIRST.
+  # V1 conventions and conflicts listed with the readings, the evidence and the choice, before the analysis.
+  CONVENTIONS: "1"
+  # V2 reported quantities are the computed ones; agreement lines in the check script.
+  REPORT_COMPUTED: "1"
+  # V3 physics checks (equilibrium, directions, symmetry, totals) in the independent check.
+  PHYSICS_CHECKS: "1"
+  # V4 a generous register: every clause applied and every input's source; uncited documents named.
+  GENEROUS_REGISTER: "1"
+  # V5 row hygiene: one clause per row, words-only requirements, only numbers the cited document prints.
+  ROW_HYGIENE: "1"
+  # V6 every mapped family names the rows of its limit and of its inputs' sources.
+  CHECK_ROW_MAP: "1"
+  # V7 deliverable tables against the task's own templates (sheets, columns, total rows).
+  DELIVERABLE_LINT: "1"
+  # V8 every explicit ask of the instruction listed and checked off.
+  EXPLICIT_ASKS: "1"
+  # V9 the objective from the delivered files, reconciled with the cost schedule.
+  OBJECTIVE_FROM_FILES: "1"

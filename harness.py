@@ -191,6 +191,113 @@ of the document set: register the clauses of it that govern. Obey any per-row li
 literally over the whole row, every cell and the prose included."""
 FAMILIES_FILE = GATE_DIR + "/families.txt"
 LINT_OK_FILE = GATE_DIR + "/lint_ok.txt"
+# e013 (v5): general rules on agreeing with a reviewer's re-analysis, a complete
+# and truthful requirements register, valid deliverables, and the objective
+# from the delivered files. Each has its own flag, all inside HARD_FIRST, so
+# that each can be measured apart. What the harness checks it reads from the
+# model's own files and the task's files, with no model call.
+# V1: every conflict between sources and every open convention listed, with
+# the readings, the evidence and the choice, in CONVENTIONS_FILE
+CONVENTIONS = os.environ.get("CONVENTIONS", "") == "1"
+# V2: reported quantities are the computed ones; `agreement:` lines compare
+# each reported value with its computation (no margin, AGREE_PCT at most)
+REPORT_COMPUTED = os.environ.get("REPORT_COMPUTED", "") == "1"
+# V3: physics checks (equilibrium, directions, symmetry, totals) in the
+# independent check; a failing one points back to the conventions
+PHYSICS_CHECKS = os.environ.get("PHYSICS_CHECKS", "") == "1"
+# V4: a generous register: every governing document, every clause applied,
+# every input's source; the documents no row cites are named to the model
+GENEROUS_REGISTER = os.environ.get("GENEROUS_REGISTER", "") == "1"
+# V5: row hygiene in the register lint: one clause per row, words only in the
+# requirement, in the value only numbers the cited document prints
+ROW_HYGIENE = os.environ.get("ROW_HYGIENE", "") == "1"
+# V6: every mapped family names its limit's rows and its inputs' source rows
+CHECK_ROW_MAP = os.environ.get("CHECK_ROW_MAP", "") == "1"
+# V7: deliverable tables against the task's own templates (sheets, columns, no
+# total row the template does not have)
+DELIVERABLE_LINT = os.environ.get("DELIVERABLE_LINT", "") == "1"
+# V8: every explicit ask of the instruction listed and checked off in ASKS_FILE
+EXPLICIT_ASKS = os.environ.get("EXPLICIT_ASKS", "") == "1"
+# V9: the objective computed from the delivered files and reconciled with the
+# cost schedule (an OBJECTIVE line of the check script)
+OBJECTIVE_FROM_FILES = os.environ.get("OBJECTIVE_FROM_FILES", "") == "1"
+CONVENTIONS_FILE = GATE_DIR + "/conventions.txt"
+ASKS_FILE = GATE_DIR + "/asks.txt"
+# the sweep copies the task's own tables to GATE_DIR/templates before the model writes (V7)
+AGREE_PCT = 0.5  # a reported value and its computation, at 3 significant figures
+OBJECTIVE_PCT = 0.5  # the objective from the files against the cost schedule
+UNCITED_SHOWN = 25  # task documents no register row cites, named at most
+AGREEMENT_RE = re.compile(r"^\s*(?:agreement|reported)\s*:", re.I)  # a HARD line's name
+AGREEMENT_NA_RE = re.compile(r"^[ \t]*AGREEMENT[ \t]*\|[ \t]*n/?a[ \t]*\|[ \t]*\S", re.I | re.M)
+PHYSICS_RE = re.compile(r"^\s*physics\s*:", re.I)  # a HARD line's name
+OBJECTIVE_LINE_RE = re.compile(r"^[ \t]*OBJECTIVE[ \t]*\|[^\n]*$", re.I | re.M)
+SCHEDULE_RE = re.compile(r"\bschedule\s*=\s*([-+]?\d+(?:\.\d+)?(?:e[-+]?\d+)?)", re.I)
+V5_ORDER_RULE = """
+- Do the reading work first, so that it is done even if time runs short: the conflicts and conventions, the \
+requirements register and the family map. Then the design and its checks, then the deliverables; the objective last."""
+CONVENTIONS_RULE = """
+- Conventions and conflicts, before the analysis: list every place where two sources disagree or a convention is \
+left open (sign, orientation, direction, origin of stations, datum, units, which revision governs, which load case). \
+Find them also by checking the data tables against the geometry and each load against its cause. Where sources imply \
+different conventions, follow the data the analysis consumes for the reported values, state the conflict and your \
+choice in the report's basis section, and size the hard capacity checks for the worse reading where that costs \
+little. Keep the list in {conventions}, one line each:
+  CONFLICT | <what> | readings: <a>; <b> | evidence: <for each> | choice: <which, and why>
+or, after looking, `CONFLICT | none | <what you compared>`. The harness reads it at every save_version."""
+REPORT_COMPUTED_RULE = """
+- Report what you compute: each reported quantity (force, shear, pressure, reaction, flow, voltage drop, ...) is the \
+value your analysis computes by the method the documents state, per item, per zone, per scenario: not an envelope, \
+not rounded up, at least 3 significant figures. Safety goes into the design choice (capacity at least demand plus \
+the margin), never into the reported demands. In {script}, give each reported quantity an agreement line, the value \
+read from the deliverable against the value computed from the design:
+  HARD | agreement: <quantity> | <case> | value=<reported> | limit=<computed> | PASS
+PASS within {pct} %; where nothing is reported, print `AGREEMENT | n/a | <why>`."""
+PHYSICS_RULE = """
+- Physics checks, inside the independent check, each its own line `HARD | physics: <what> | <case> | ...`: equilibrium \
+in each direction (applied load against the sum of reactions, case by case), the direction of each load against its \
+cause, symmetric cases giving symmetric results, totals against their parts. A failing physics line means a model \
+error or a convention conflict: go back to the conventions before you change the design."""
+GENEROUS_REGISTER_RULE = """
+- The requirements register, when the task asks for one, is complete before it is short: register every governing \
+document, and in each every clause, table, note or property set your work applied: the rule's clause, each method \
+clause, and the source of every input value (model property set, drawing note, survey, report, letter, catalogue \
+table, standards-library clause), each in its own row. Never drop a genuine row (a clause or an input source you \
+applied), and stay under any row cap the task sets. A finding on a row \
+is to be fixed, not deleted."""
+ROW_HYGIENE_RULE = """
+- Register rows: one clause per row; the document as the governing revision's identifier prints it; the requirement \
+in words only (no digits), with the clause's own key words; the value only the numbers the cited clause prints, as \
+plain decimals (no thousands separators, no currency symbols), with the units in the units cell. An input value from \
+another document gets its own row citing that document. The harness checks each value number against the cited \
+document's text."""
+CHECK_ROW_MAP_RULE = """
+- In the family map, each family also names the register rows of its inputs' sources: append \
+`| inputs: <document> :: <clause>; ...` to its FAMILY line (or `| inputs: none (<why>)`), beside `register:` for its \
+limit's rows. The harness reports every family whose limit or inputs have no row."""
+DELIVERABLE_LINT_RULE = """
+- Deliverables: copy every code, name and identifier verbatim from its catalogue or template; itemised schedules \
+hold item rows only (a total row only where the template has one); quantities reconcile with the drawings and the \
+model; geometry respects openings and exclusions; files, names, sheets and columns exactly as the template gives \
+them. The harness compares your tables with the task's own templates."""
+EXPLICIT_ASKS_RULE = """
+- Every explicit ask of the instruction (each file and its exact name, addressee, date, signature block, heading, \
+each action in an app or tool), listed and checked off in {asks}, one line each:
+  ASK | <ask, in the instruction's words> | DONE | <where it is done>
+(OPEN while it is not). In a memo, review or reply, one explicit sentence per finding: what it is, the value, the \
+source, the consequence. The harness reads the list at every save_version."""
+OBJECTIVE_RULE = """
+- The objective, once every hard family passes: compute it from the delivered files as a reviewer would (the task's \
+cost clause, every priced item) and reconcile it with your cost schedule; optimise with the verified model by a \
+systematic search over the discrete choices, keeping the hard-check margin small. In {script}, print
+  OBJECTIVE | <name> | value=<from the delivered files> | schedule=<the schedule's total>
+(within {pct} % of each other)."""
+V5_CHECK_NOTE = {
+    "conventions": "Check the engineer's conventions and conflicts ({file}) against the data and the geometry: a "
+                   "convention that disagrees with the data the analysis consumes changes every reported value.",
+    "reported": "Reported quantities must be the computed values (not envelopes, not rounded up): compare a few with "
+                "your own computation.",
+    "physics": "Check equilibrium in each direction, the direction of each load against its cause, and symmetry.",
+}
 LINT_SEC = 150
 LINT_PROBLEMS = 30  # lint findings sent back, at most
 FIRST_MAX_PCT, FIRST_MIN_PCT = 97, 103  # as under HARD_GATE: no margin taken from a grader
@@ -377,6 +484,23 @@ if a.get("corpus"):  # the task's own files, before the model writes any (e011's
   os.makedirs(os.path.dirname(a["corpus"]), exist_ok=True)
   with open(a["corpus"], "w", encoding="utf-8") as f:
     json.dump(listed, f)
+  if a.get("templates"):  # e013 V7: the task's own tables, as given, for the deliverable lint
+    copied, total = 0, 0
+    for path in listed:
+      if copied >= 300 or total > 150 * 2**20 or remaining() <= 0:
+        break
+      if not path.lower().endswith((".xlsx", ".xlsm", ".csv", ".tsv")):
+        continue
+      try:
+        if os.path.getsize(path) > 5 * 2**20:
+          continue
+        dest = os.path.join(a["templates"], os.path.relpath(path, a["root"]))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copyfile(path, dest)
+        copied += 1
+        total += os.path.getsize(dest)
+      except OSError:
+        continue
 seen, hits, read, unread, spent = set(), [], 0, [], False
 for folder, dirs, names in os.walk(a["root"]):
   dirs[:] = [] if spent else sorted(d for d in dirs if d.lower() not in SKIP and not d.startswith("."))
@@ -592,11 +716,21 @@ def register_rows():
       clause = next((j for j, h in enumerate(heads) if "clause" in h or h in ("section", "reference")), None)
       if doc is None or clause is None:
         continue
+      taken = {doc, clause}
+      def role(test):
+        j = next((j for j, h in enumerate(heads) if j not in taken and h and test(h)), None)
+        if j is not None:
+          taken.add(j)
+        return j
+      unit = role(lambda h: h.startswith("unit") or h in ("uom", "units"))
+      val = role(lambda h: "value" in h or h in ("limit", "limits", "number", "numbers", "statedvalue"))
+      req = role(lambda h: h.startswith(("requirement", "description", "text", "criterion", "criteria")))
       for k, r in enumerate(rows[i + 1:], start=i + 2):
         if any(str(c).strip() for c in r):
           r = list(r) + [""] * (len(row) - len(r))
+          cell = lambda j: str(r[j]).strip() if j is not None and j < len(r) else None
           out.append({"where": f"{name} row {k}", "cells": [str(c) for c in r], "doc": str(r[doc]).strip(),
-                      "clause": str(r[clause]).strip()})
+                      "clause": str(r[clause]).strip(), "req": cell(req), "val": cell(val), "unit": cell(unit)})
       break
   return out
 skip_files = set()
@@ -679,6 +813,55 @@ def clause_in(part, text):
     return re.search(r"(?<![\d.])" + re.escape(part) + r"(?![\d])", text) is not None
   flat = " ".join(text.lower().split())
   return " ".join(part.lower().split()) in flat
+V5 = a.get("v5") or {}
+THOUSANDS = re.compile(r"(?<![\d.,])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d,])")
+NUM = re.compile(r"(?<![\w.])[-+\u2212]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[-+]?\d+)?", re.I)
+def numbers(text):
+  text = THOUSANDS.sub(lambda m: m.group(0).replace(",", ""), str(text))
+  out = []
+  for x in NUM.findall(text):
+    try:
+      out.append(abs(float(x.replace("\u2212", "-"))))
+    except ValueError:
+      pass
+  return out
+def numkey(v):
+  return f"{v:.10g}"
+numsets = {}
+def printed(v, paths):
+  for p in paths:
+    if p not in numsets:
+      numsets[p] = {numkey(x) for x in numbers(file_text(p) or "")}
+    if any(numkey(x) in numsets[p] for x in (v, v * 100, v / 100)):  # a percent written as a fraction, or back
+      return True
+  return False
+def hygiene(r, docs):
+  found = []
+  parts = [x for x in re.split(r"[;,&]|\band\b", r["clause"]) if x.strip()]
+  if len(parts) > 1:
+    found.append(f"one clause per row: split '{r['clause'][:80]}' into {len(parts)} rows")
+  if r.get("req") and re.search(r"\d", r["req"]):
+    found.append(f"requirement '{r['req'][:80]}' has digits: words only, with the clause's own key words (numbers go "
+                 "in the value cell, identifiers in the document or clause cell)")
+  val = r.get("val")
+  if val:
+    sep = THOUSANDS.findall(val)
+    if sep:
+      found.append(f"value '{val[:60]}': write {sep[0]} as {sep[0].replace(',', '')} (no thousands separators)")
+    if re.search(r"[$\u20ac\u00a3\u00a5]", val):
+      found.append(f"value '{val[:60]}' has a currency symbol: plain numbers only, the currency in the units cell")
+    rest = NUM.sub(" ", THOUSANDS.sub(" ", val)).strip().lower()
+    if r.get("unit") is not None and re.search(r"[a-z]", rest) and rest not in ("n/a", "na", "none", "-"):
+      found.append(f"value '{val[:60]}' holds words or units: only numbers in the value cell, the units in the units cell")
+    paths = [c["path"] for c in docs]
+    if paths and all(file_text(p) is not None for p in paths):
+      missing = [x for x in numbers(val) if not printed(x, paths)]
+      if missing:
+        found.append(f"value number(s) {', '.join(numkey(x) for x in missing[:5])} not printed in "
+                     f"'{os.path.basename(paths[0])}': remove them from this row and keep the row (an input from another "
+                     "document gets its own row citing that document)")
+  return found
+cited = set()
 ok_docs, ok_clauses, ok_target = set(), set(), ""
 try:
   with open(a["ok"], encoding="utf-8", errors="replace") as f:
@@ -694,7 +877,7 @@ except OSError:
   pass
 rows = register_rows()
 problems, accepted, unread = [], [], []
-wrong = 0
+wrong = wrong_core = 0  # wrong_core: rows with a finding other than e013's hygiene
 heads = {}
 for r in rows:
   if left() < 5:
@@ -702,6 +885,7 @@ for r in rows:
     break
   joined = " | ".join(r["cells"])
   bad = []
+  core = 0
   docs = match_doc(r["doc"]) if r["doc"] else []
   dn = norm(r["doc"])
   if not r["doc"]:
@@ -728,8 +912,14 @@ for r in rows:
         if not any(clause_in(part, t) for t in texts):
           (accepted if (dn, norm(part)) in ok_clauses else bad).append(
               f"clause '{part.strip()}' not found in '{os.path.basename(docs[0]['path'])}'")
+    cited.update(c["path"] for c in docs)
+    core = len(bad)
+    if V5.get("hygiene"):
+      for x in hygiene(r, docs):
+        (accepted if (dn, norm(r["clause"])) in ok_clauses else bad).append(x)
   if bad:
     wrong += 1
+    wrong_core += bool(core or not docs)
     problems.append(f"{r['where']}: " + "; ".join(bad))
 families = []
 try:
@@ -747,6 +937,19 @@ if fam_text is not None:
     reg_part = next((x for x in parts[1:] if x.lower().startswith("register")), "")
     names = [x.strip() for x in lines_part.split(":", 1)[-1].split(";") if x.strip()] if lines_part else []
     refs = [x.strip() for x in reg_part.split(":", 1)[-1].split(";") if x.strip()] if reg_part else []
+    inp_part = next((x for x in parts[1:] if x.lower().startswith("inputs")), None)
+    inputs = [x.strip() for x in inp_part.split(":", 1)[-1].split(";") if x.strip()] if inp_part else []
+    gaps = []  # e013 V6: a family with no row for its limit, or none for its inputs' sources
+    if V5.get("rowmap") and rows:
+      if not refs:
+        gaps.append("no register row named for its limit (register: <document> :: <clause>)")
+      if inp_part is None:
+        gaps.append("its inputs' sources are not named (inputs: <document> :: <clause>; ..., or inputs: none (<why>))")
+      elif len(inputs) == 1 and re.match(r"none\b", inputs[0], re.I):
+        if not re.search(r"\(\s*\S", inputs[0]):
+          gaps.append("inputs: none needs its reason, inputs: none (<why>)")
+        inputs = []
+      refs = refs + inputs
     missing = []
     for ref in refs:
       d, _, cl = ref.partition("::")
@@ -758,11 +961,78 @@ if fam_text is not None:
       if not hit:
         missing.append(ref)
     families.append({"name": name[:120], "lines": [x[:120] for x in names[:20]], "refs": len(refs),
-                     "missing": missing[:5]})
+                     "missing": missing[:5], "gaps": gaps})
     if len(families) >= 300:
       break
-print(json.dumps({"ok_target": ok_target, "tables": len({r["where"].rsplit(" row ", 1)[0] for r in rows}), "rows": len(rows),
-                  "wrong": wrong, "problems": [p[:300] for p in problems[:60]], "accepted": accepted[:40],
+def own_lines(path, tag):  # e013 V1, V8: the model's own lists, None when the file does not exist
+  if not path:
+    return None
+  try:
+    with open(path, encoding="utf-8", errors="replace") as f:
+      return [[x.strip() for x in line.split("|")[1:]] for line in f
+              if re.match(r"^\s*" + tag + r"\s*\|", line, re.I)][:200]
+  except OSError:
+    return None
+conventions = own_lines(a.get("conventions"), "CONFLICT")
+asks = own_lines(a.get("asks"), "ASK")
+uncited = []
+if V5.get("uncited") and rows:
+  DOCS = (".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".md", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml",
+          ".html", ".htm", ".xml", ".ifc", ".dxf", ".tex", ".rst")
+  for c in corpus:
+    low = c["path"].lower()
+    if (low.endswith(DOCS) and c["path"] not in cited and c["path"] not in later
+        and c["n"] not in ok_docs and norm(os.path.basename(c["path"])) not in ok_docs):
+      uncited.append(os.path.relpath(c["path"], ROOT))
+deliverable_problems = []
+if a.get("templates") and os.path.isdir(a["templates"]):
+  TOTAL = re.compile(r"^\s*(?:grand\s+|sub-?\s*)?totals?\b", re.I)
+  given = {}
+  for d, dirs, fs in os.walk(a["templates"]):
+    for f in fs:
+      given.setdefault(f.lower(), os.path.join(d, f))
+  def header(rows):
+    best = max(rows[:10], key=lambda r: sum(1 for c in r if str(c).strip()), default=[])
+    return [str(c).strip() for c in best if str(c).strip()]
+  def totals(rows):
+    return [i + 1 for i, r in enumerate(rows) if any(TOTAL.match(str(c)) for c in r[:3])]
+  for name, rows_d in deliverable_tables():
+    base = name.split(" [")[0]
+    tpl = given.get(os.path.basename(base).lower())
+    if not tpl or norm(os.path.basename(base)) in ok_docs:
+      continue
+    with open(tpl, "rb") as h:
+      tsheets = dict((n.split(" [", 1)[-1].rstrip("]") if " [" in n else "", r)
+                     for n, r in tables(os.path.basename(tpl), h.read()))
+    sheet = name.split(" [", 1)[1].rstrip("]") if " [" in name else ""
+    t_rows = tsheets.get(sheet)
+    if t_rows is None:
+      continue
+    have = {norm(c) for r in rows_d[:10] for c in r if str(c).strip()}
+    lost = [c for c in header(t_rows) if norm(c) not in have]
+    if lost:
+      deliverable_problems.append(f"{name}: columns of the task's template missing: {', '.join(lost[:8])}")
+    extra = totals(rows_d)
+    if extra and not totals(t_rows):
+      deliverable_problems.append(f"{name}: total row(s) {extra[:5]} in an itemised table whose template has none: "
+                                  "item rows only")
+  delivered = {}
+  for name, _ in deliverable_tables():
+    base, _, sheet = name.partition(" [")
+    delivered.setdefault(os.path.basename(base).lower(), set()).add(sheet.rstrip("]"))
+  for low, sheets in delivered.items():
+    tpl = given.get(low)
+    if not tpl or norm(low) in ok_docs or not low.endswith((".xlsx", ".xlsm")):
+      continue
+    with open(tpl, "rb") as h:
+      want = [n.split(" [", 1)[1].rstrip("]") for n, _ in tables(os.path.basename(tpl), h.read()) if " [" in n]
+    gone = [w for w in want if w not in sheets]
+    if gone:
+      deliverable_problems.append(f"{low}: sheets of the task's template missing: {', '.join(gone[:8])}")
+print(json.dumps({"conventions": conventions, "asks": asks, "uncited": uncited[:200], "uncited_n": len(uncited),
+                  "deliverables": deliverable_problems[:30],
+                  "ok_target": ok_target, "tables": len({r["where"].rsplit(" row ", 1)[0] for r in rows}), "rows": len(rows),
+                  "wrong": wrong, "wrong_core": wrong_core, "problems": [p[:300] for p in problems[:60]], "accepted": accepted[:40],
                   "unread": unread[:20],
                   "families": families if fam_text is not None else None}))
 """
@@ -2132,7 +2402,8 @@ class Agent:
                     if self.gate
                     else ""
                 )
-                + (self.hard_first_rules() if self.hard_first else ""),
+                + (self.hard_first_rules() if self.hard_first else "")
+                + (self.v5_rules() if self.hard_first else ""),
             ),
         },
         {
@@ -3085,7 +3356,8 @@ class Agent:
             "content": (SECURE_CHECKER if self.secure else CHECKER).format(
                 workdir=self.session.workdir, steps=CHECK_STEPS
             )
-            + (G_FIRST_CHECK_NOTE if self.g_first else ""),
+            + (G_FIRST_CHECK_NOTE if self.g_first else "")
+            + self.v5_check_note(),
         },
         {
             "role": "user",
@@ -3203,6 +3475,8 @@ class Agent:
     }
     if self.hard_first:
       args["corpus"] = f"{GATE_DIR}/corpus.json"
+      if DELIVERABLE_LINT:
+        args["templates"] = f"{GATE_DIR}/templates"
     limit = SWEEP_SEC
     if self.total_time:
       limit = min(limit, max(30, int(SWEEP_SHARE * self.total_time)))
@@ -3333,8 +3607,25 @@ class Agent:
       first = await self.first_problems(names)
       first += self.enforced_problems(lines, output)
       problems += first
-      extra = len(first)
+      # e013: v5's findings are sent back but do not rank versions, so that a
+      # larger register is never put back to a smaller one for its findings
+      extra = max(
+          0,
+          len(first)
+          - int(self.first_found.get("advisory") or 0)
+          - len(self.v5_line_problems(lines, output)),
+      )
       gate.update(self.first_found)
+      if (
+          OBJECTIVE_FROM_FILES
+          and any(c.get("kind") == "objective" for c in self.register)
+          and not OBJECTIVE_LINE_RE.search(output)
+      ):
+        gate["notes"] = list(gate.get("notes") or []) + [
+            f"- {self.gate_script()} prints no OBJECTIVE line: compute the"
+            " objective from the delivered files and print `OBJECTIVE | <name>"
+            " | value=<from the files> | schedule=<the schedule's total>`."
+        ]
     gate["problems"] = problems
     gate["ok"] = not problems
     crashed = bool(result.get("exit_code") or result.get("timed_out"))
@@ -3376,8 +3667,11 @@ class Agent:
       The problem lines.
     """
     problems = []
+    name = lambda m: m.group(1).split("|")[0]  # pylint: disable=unnecessary-lambda-assignment
+    physics = lambda m: PHYSICS_CHECKS and PHYSICS_RE.match(name(m))  # pylint: disable=unnecessary-lambda-assignment
+    agreement = lambda m: REPORT_COMPUTED and AGREEMENT_RE.match(name(m))  # pylint: disable=unnecessary-lambda-assignment
     if lines and not INDEPENDENT_NA_RE.search(output) and not any(
-        INDEPENDENT_RE.match(m.group(1).split("|")[0]) for m in lines
+        INDEPENDENT_RE.match(name(m)) or physics(m) for m in lines
     ):
       problems.append(
           "- no independent check: add a line `HARD | balance: <what> | ...`"
@@ -3391,8 +3685,10 @@ class Agent:
           m.group(2).upper() != "PASS"
           or EXACT_RE.search(m.group(0))
           or INDEPENDENT_RE.match(m.group(1).split("|")[0])
+          or physics(m)
+          or agreement(m)
       ):
-        continue  # a balance or example line agrees by design
+        continue  # a balance, example, physics or agreement line agrees by design
       value, limit = VALUE_RE.search(m.group(0)), LIMIT_RE.search(m.group(0))
       if not value or not limit:
         continue
@@ -3407,7 +3703,60 @@ class Agent:
             f" {GATE_MIN_PCT} % of a minimum; mark an exact value or a stated"
             " tolerance with `exact` or `tolerance` in the line)."
         )
+    problems += Agent.v5_line_problems(lines, output)
     return problems[:GATE_PROBLEMS]
+
+  @staticmethod
+  def v5_line_problems(lines: list[Any], output: str) -> list[str]:
+    """e013 (v5), from the script's own lines: V2's agreement lines (one at
+    least, or a reasoned n/a; each within AGREE_PCT), V3's failing physics
+    lines pointed back to the conventions, V9's objective against the cost
+    schedule."""
+    problems = []
+    if REPORT_COMPUTED and lines:
+      agree = [m for m in lines if AGREEMENT_RE.match(m.group(1).split("|")[0])]
+      if not agree and not AGREEMENT_NA_RE.search(output):
+        problems.append(
+            "- no agreement line: for each reported quantity print `HARD |"
+            " agreement: <quantity> | <case> | value=<reported> |"
+            " limit=<computed> | PASS`, or `AGREEMENT | n/a | <why>` where"
+            " nothing is reported."
+        )
+      for m in agree:
+        value, limit = VALUE_RE.search(m.group(0)), LIMIT_RE.search(m.group(0))
+        if not value or not limit:
+          continue
+        v, lim = float(value.group(1)), float(limit.group(1))
+        if abs(v - lim) > AGREE_PCT / 100 * max(abs(lim), 1e-12):
+          problems.append(
+              f"- agreement: {m.group(0).strip()[:200]}: the reported value"
+              f" differs from the computed one by more than {AGREE_PCT} %:"
+              " report the computed value (safety goes into the design, not"
+              " into the reported value)."
+          )
+    if PHYSICS_CHECKS:
+      for m in lines:
+        if m.group(2).upper() == "FAIL" and PHYSICS_RE.match(m.group(1).split("|")[0]):
+          problems.append(
+              f"- physics: {m.group(0).strip()[:200]}: a model error or a"
+              " convention conflict: check the conventions"
+              + (f" ({CONVENTIONS_FILE})" if CONVENTIONS else "")
+              + " before you change the design."
+          )
+    if OBJECTIVE_FROM_FILES:
+      for m in OBJECTIVE_LINE_RE.finditer(output):
+        value, sched = VALUE_RE.search(m.group(0)), SCHEDULE_RE.search(m.group(0))
+        if not value or not sched:
+          continue
+        v, sv = float(value.group(1)), float(sched.group(1))
+        if abs(v - sv) > OBJECTIVE_PCT / 100 * max(abs(sv), 1e-12):
+          problems.append(
+              f"- objective: {m.group(0).strip()[:200]}: the objective from the"
+              " delivered files and the cost schedule differ by more than"
+              f" {OBJECTIVE_PCT} %: reconcile them (every priced item, the"
+              " task's cost clause)."
+          )
+    return problems
 
   @staticmethod
   def notes_text(gate: dict[str, Any]) -> str:
@@ -3421,7 +3770,8 @@ class Agent:
     exceptions) last changed, or None if that could not be read."""
     files = " ".join(
         shlex.quote(f)
-        for f in (self.gate_script(), FAMILIES_FILE, LINT_OK_FILE)
+        for f in (self.gate_script(), FAMILIES_FILE, LINT_OK_FILE,
+                  CONVENTIONS_FILE, ASKS_FILE)
     )
     try:
       result = await self.session.exec(
@@ -3447,6 +3797,34 @@ class Agent:
         sources=SOURCES_RULE if REGISTER_SOURCES else "",
     )
 
+  def v5_rules(self) -> str:
+    """e013 (v5): the rules whose flags are on, in the order of the work."""
+    script = self.gate_script()
+    reading = CONVENTIONS or GENEROUS_REGISTER or ROW_HYGIENE or CHECK_ROW_MAP
+    return (
+        (V5_ORDER_RULE if reading else "")
+        + (CONVENTIONS_RULE.format(conventions=CONVENTIONS_FILE) if CONVENTIONS else "")
+        + (GENEROUS_REGISTER_RULE if GENEROUS_REGISTER else "")
+        + (ROW_HYGIENE_RULE if ROW_HYGIENE else "")
+        + (CHECK_ROW_MAP_RULE if CHECK_ROW_MAP else "")
+        + (REPORT_COMPUTED_RULE.format(script=script, pct=AGREE_PCT) if REPORT_COMPUTED else "")
+        + (PHYSICS_RULE if PHYSICS_CHECKS else "")
+        + (DELIVERABLE_LINT_RULE if DELIVERABLE_LINT else "")
+        + (EXPLICIT_ASKS_RULE.format(asks=ASKS_FILE) if EXPLICIT_ASKS else "")
+        + (OBJECTIVE_RULE.format(script=script, pct=OBJECTIVE_PCT) if OBJECTIVE_FROM_FILES else "")
+    )
+
+  def v5_check_note(self) -> str:
+    """e013 (v5): what the checker also looks at, for the rules that are on."""
+    if not self.hard_first:
+      return ""
+    points = (
+        ([V5_CHECK_NOTE["conventions"].format(file=CONVENTIONS_FILE)] if CONVENTIONS else [])
+        + ([V5_CHECK_NOTE["reported"]] if REPORT_COMPUTED else [])
+        + ([V5_CHECK_NOTE["physics"]] if PHYSICS_CHECKS else [])
+    )
+    return "\n\n" + "\n".join(f"- {x}" for x in points) if points else ""
+
   async def first_problems(self, names: set[str]) -> list[str]:
     """e011, beside the check script: the family map against the task's
     target and the HARD lines printed, and the lint of the register (no model
@@ -3467,6 +3845,12 @@ class Agent:
         "families": FAMILIES_FILE, "ok": LINT_OK_FILE,
         "cache": f"{GATE_DIR}/lint_cache",
         "corpus": f"{GATE_DIR}/corpus.json",
+        # e013 (v5)
+        "v5": {"hygiene": ROW_HYGIENE, "rowmap": CHECK_ROW_MAP,
+               "uncited": GENEROUS_REGISTER},
+        "conventions": CONVENTIONS_FILE if CONVENTIONS else "",
+        "asks": ASKS_FILE if EXPLICIT_ASKS else "",
+        "templates": f"{GATE_DIR}/templates" if DELIVERABLE_LINT else "",
     }
     cap = min(
         LINT_SEC, int(self.session.limits.get("exec_timeout_sec") or 600)
@@ -3477,6 +3861,7 @@ class Agent:
     args["budget_sec"] = max(5, cap - 20)  # the rest: reading the families, the reply
     problems: list[str] = []
     found: dict[str, Any] = {}
+    advisory = 0  # e013 (v5): findings sent to the model, not counted in a version's rank
     if cap >= GATE_MIN_RUN_SEC and args["root"] != "/":
       command = (
           f"python3 - {shlex.quote(json.dumps(args))} <<'PLE_LINT'\n"
@@ -3532,15 +3917,95 @@ class Agent:
               f"- family '{fam.get('name')}': no register row with "
               + "; ".join(map(str, fam["missing"][:3]))
           )
-    problems += [f"- register: {x}" for x in found.get("problems") or []][
+        for gap in fam.get("gaps") or []:  # e013 V6
+          problems.append(f"- family '{fam.get('name')}': {gap}")
+          advisory += 1
+    register = [f"- register: {x}" for x in found.get("problems") or []][
         :LINT_PROBLEMS
     ]
+    # e013: rows whose only findings are v5's hygiene are sent, not ranked
+    core = found.get("wrong_core", found.get("wrong", 0))
+    advisory += len(register) - min(len(register), int(core or 0))
+    if register and GENEROUS_REGISTER:
+      advisory += 1
+      register.append(
+          "- register: fix each row named above in place; do not delete a"
+          " genuine row to clear a finding."
+      )
+    problems += register
+    v5 = self.v5_problems(found, notes)
+    problems += v5
+    advisory += len(v5)
     self.first_found = {
         "families": len(families), "target": target,
         "lint_rows": found.get("rows", 0), "lint_wrong": found.get("wrong", 0),
-        "notes": notes,
+        "notes": notes, "advisory": advisory,
     }
     return problems
+
+  @staticmethod
+  def v5_problems(found: dict[str, Any], notes: list[str]) -> list[str]:
+    """e013 (v5), from the lint's answer (no model call): the conventions
+    list (V1), the asks list (V8) and the deliverable tables against the
+    task's templates (V7) as problems; the task documents no register row
+    cites (V4) as a note.
+
+    Args:
+      found: the lint's answer.
+      notes: the notes for the model, appended to.
+
+    Returns:
+      The problem lines.
+    """
+    problems = []
+    if CONVENTIONS:
+      lines = found.get("conventions")
+      if not lines:
+        problems.append(
+            f"- conventions: {CONVENTIONS_FILE} has no CONFLICT line yet: list"
+            " every conflict between sources and every open convention (sign,"
+            " orientation, direction, datum, units, governing revision, load"
+            " case) with `CONFLICT | <what> | readings: ... | evidence: ... |"
+            " choice: ...`, or `CONFLICT | none | <what you compared>`."
+        )
+      for parts in lines or []:
+        what = parts[0] if parts else ""
+        if what.lower() in ("none", "n/a"):
+          if len(parts) < 2 or not parts[1]:
+            problems.append(
+                "- conventions: `CONFLICT | none` needs what you compared."
+            )
+        elif not any(x.lower().startswith("choice") and x.split(":", 1)[-1].strip()
+                     for x in parts[1:]):
+          problems.append(
+              f"- conventions: '{what[:100]}' has no `choice: <which, and"
+              " why>`."
+          )
+    if EXPLICIT_ASKS:
+      asks = found.get("asks")
+      if not asks:
+        problems.append(
+            f"- asks: {ASKS_FILE} has no ASK line yet: list every explicit ask"
+            " of the instruction, `ASK | <ask> | DONE | <where>`."
+        )
+      for parts in asks or []:
+        if len(parts) < 2 or parts[1].strip().upper() != "DONE":
+          problems.append(
+              f"- asks: not done: {' | '.join(parts)[:200]}"
+          )
+    problems += [f"- deliverable: {x}" for x in found.get("deliverables") or []]
+    if GENEROUS_REGISTER and found.get("uncited"):
+      shown = found["uncited"][:UNCITED_SHOWN]
+      more = int(found.get("uncited_n") or len(shown)) - len(shown)
+      notes.append(
+          "- register: no row cites these task documents: "
+          + ", ".join(map(str, shown))
+          + (f" and {more} more" if more > 0 else "")
+          + ". Register what your work applied from each (a rule, a method,"
+          " an input's source); one that does not apply: write `<document> ::"
+          f" not applied` to {LINT_OK_FILE}."
+      )
+    return problems[:GATE_PROBLEMS]
 
   def gate_time(self) -> bool:
     """Whether more than GATE_STOP_SHARE of the task's time is left (always,
