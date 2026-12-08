@@ -65,6 +65,7 @@ env:
   GENEROUS_REGISTER: "1"
   # V5 row hygiene: one clause per row, words-only requirements, only numbers the cited document prints.
   ROW_HYGIENE: "1"
+  REGISTER_VALUES: "1"
   # V6 every mapped family names the rows of its limit and of its inputs' sources.
   CHECK_ROW_MAP: "1"
   # V7 deliverable tables against the task's own templates (sheets, columns, total rows).

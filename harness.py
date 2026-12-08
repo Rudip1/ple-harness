@@ -221,6 +221,10 @@ EXPLICIT_ASKS = os.environ.get("EXPLICIT_ASKS", "") == "1"
 # V9: the objective computed from the delivered files and reconciled with the
 # cost schedule (an OBJECTIVE line of the check script)
 OBJECTIVE_FROM_FILES = os.environ.get("OBJECTIVE_FROM_FILES", "") == "1"
+# v6 (e014): register values as the source prints them (its number, its unit,
+# never an empty cell where the source prints one), every table a choice was
+# made from and every model property set an input was read from in its own row
+REGISTER_VALUES = os.environ.get("REGISTER_VALUES", "") == "1"
 CONVENTIONS_FILE = GATE_DIR + "/conventions.txt"
 ASKS_FILE = GATE_DIR + "/asks.txt"
 # the sweep copies the task's own tables to GATE_DIR/templates before the model writes (V7)
@@ -291,6 +295,14 @@ cost clause, every priced item) and reconcile it with your cost schedule; optimi
 systematic search over the discrete choices, keeping the hard-check margin small. In {script}, print
   OBJECTIVE | <name> | value=<from the delivered files> | schedule=<the schedule's total>
 (within {pct} % of each other)."""
+REGISTER_VALUES_RULE = """
+- Register values: the value cell holds the number exactly as the cited source prints it, in the source's own unit \
+(a model that stores millimetres gives millimetres, a coefficient stays a coefficient), never a converted or rounded \
+number and never an empty cell where the cited clause, table or property set prints the value you used. Register \
+every catalogue, schedule or table a product, section, rating or rate was chosen from, in its own row citing the \
+table itself (not only its notes), and every model property set an input was read from, in its own row with the \
+value read. A lint finding on a value is fixed by writing the source's own number and unit, never by emptying the \
+cell."""
 V5_CHECK_NOTE = {
     "conventions": "Check the engineer's conventions and conflicts ({file}) against the data and the geometry: a "
                    "convention that disagrees with the data the analysis consumes changes every reported value.",
@@ -856,11 +868,39 @@ def hygiene(r, docs):
     paths = [c["path"] for c in docs]
     if paths and all(file_text(p) is not None for p in paths):
       missing = [x for x in numbers(val) if not printed(x, paths)]
-      if missing:
+      if missing and V5.get("values"):
+        found.append(f"value number(s) {', '.join(numkey(x) for x in missing[:5])} not printed in "
+                     f"'{os.path.basename(paths[0])}': write the value exactly as this document prints it, in its own "
+                     "unit (do not convert or round it), or cite the document that prints it; never empty the cell")
+      elif missing:
         found.append(f"value number(s) {', '.join(numkey(x) for x in missing[:5])} not printed in "
                      f"'{os.path.basename(paths[0])}': remove them from this row and keep the row (an input from another "
                      "document gets its own row citing that document)")
+  elif V5.get("values") and r.get("clause"):
+    nums = clause_numbers(r["clause"], [c["path"] for c in docs])
+    if nums:
+      found.append(f"value cell empty, but clause '{r['clause'][:40]}' prints {', '.join(nums[:3])}: write the value "
+                   "you used, as printed, with its unit")
   return found
+def clause_numbers(clause, paths):
+  # numbers printed on the line where the clause appears, other than the clause's own number and record ids
+  part = CLAUSE_PREFIX.sub("", clause.strip()).strip(" .")
+  if not part:
+    return []
+  numeric = re.fullmatch(r"\d+(?:\.\d+)*[a-z]?", part, re.I)
+  pat = re.compile((r"(?<![\d.])" + re.escape(part) + r"(?![\d])") if numeric else re.escape(part), re.I)
+  out = []
+  for p in paths:
+    for line in (file_text(p) or "").splitlines():
+      if not pat.search(line):
+        continue
+      rest = re.sub(r"#\d+", " ", pat.sub(" ", line, count=1))
+      for x in NUM.findall(THOUSANDS.sub(lambda m: m.group(0).replace(",", ""), rest)):
+        if x not in out:
+          out.append(x)
+      if out:
+        return out
+  return out
 cited = set()
 ok_docs, ok_clauses, ok_target = set(), set(), ""
 try:
@@ -3800,13 +3840,14 @@ class Agent:
   def v5_rules(self) -> str:
     """e013 (v5): the rules whose flags are on, in the order of the work."""
     script = self.gate_script()
-    reading = CONVENTIONS or GENEROUS_REGISTER or ROW_HYGIENE or CHECK_ROW_MAP
+    reading = CONVENTIONS or GENEROUS_REGISTER or ROW_HYGIENE or CHECK_ROW_MAP or REGISTER_VALUES
     return (
         (V5_ORDER_RULE if reading else "")
         + (CONVENTIONS_RULE.format(conventions=CONVENTIONS_FILE) if CONVENTIONS else "")
         + (GENEROUS_REGISTER_RULE if GENEROUS_REGISTER else "")
         + (ROW_HYGIENE_RULE if ROW_HYGIENE else "")
         + (CHECK_ROW_MAP_RULE if CHECK_ROW_MAP else "")
+        + (REGISTER_VALUES_RULE if REGISTER_VALUES else "")
         + (REPORT_COMPUTED_RULE.format(script=script, pct=AGREE_PCT) if REPORT_COMPUTED else "")
         + (PHYSICS_RULE if PHYSICS_CHECKS else "")
         + (DELIVERABLE_LINT_RULE if DELIVERABLE_LINT else "")
@@ -3847,7 +3888,7 @@ class Agent:
         "corpus": f"{GATE_DIR}/corpus.json",
         # e013 (v5)
         "v5": {"hygiene": ROW_HYGIENE, "rowmap": CHECK_ROW_MAP,
-               "uncited": GENEROUS_REGISTER},
+               "uncited": GENEROUS_REGISTER, "values": REGISTER_VALUES},
         "conventions": CONVENTIONS_FILE if CONVENTIONS else "",
         "asks": ASKS_FILE if EXPLICIT_ASKS else "",
         "templates": f"{GATE_DIR}/templates" if DELIVERABLE_LINT else "",
