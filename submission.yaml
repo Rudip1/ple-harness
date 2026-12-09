@@ -74,3 +74,9 @@ env:
   EXPLICIT_ASKS: "1"
   # V9 the objective from the delivered files, reconciled with the cost schedule.
   OBJECTIVE_FROM_FILES: "1"
+  # v7 (e015): a findings sheet (the determination first, one sentence per finding, each naming its delivered
+  # file); the harness checks each line's numbers and key words against that file's text.
+  FINDINGS_SHEET: "1"
+  # v7 (e016): the checker settles what it can exactly (register values against their sources, conventions against
+  # the data, delivered numbers re-derived) instead of hand approximations of a numerical model.
+  CHECKER_RETARGET: "1"

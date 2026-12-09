@@ -225,6 +225,17 @@ OBJECTIVE_FROM_FILES = os.environ.get("OBJECTIVE_FROM_FILES", "") == "1"
 # never an empty cell where the source prints one), every table a choice was
 # made from and every model property set an input was read from in its own row
 REGISTER_VALUES = os.environ.get("REGISTER_VALUES", "") == "1"
+# v7 (e015): a findings sheet: the determination and every finding as one
+# sentence, each checked by the harness against the text of the delivered
+# file it names (its numbers and key words)
+FINDINGS_SHEET = os.environ.get("FINDINGS_SHEET", "") == "1"
+# v7 (e016): the checker aimed at what it can settle exactly (register values
+# against their sources, conventions against the data, findings against the
+# deliverables, the delivered numbers re-derived), not hand approximations of
+# a numerical model
+CHECKER_RETARGET = os.environ.get("CHECKER_RETARGET", "") == "1"
+FINDINGS_FILE = GATE_DIR + "/findings.txt"
+FINDING_WORDS_SHARE = 0.6  # a finding's key words found in its file, at least
 CONVENTIONS_FILE = GATE_DIR + "/conventions.txt"
 ASKS_FILE = GATE_DIR + "/asks.txt"
 # the sweep copies the task's own tables to GATE_DIR/templates before the model writes (V7)
@@ -303,13 +314,42 @@ every catalogue, schedule or table a product, section, rating or rate was chosen
 table itself (not only its notes), and every model property set an input was read from, in its own row with the \
 value read. A lint finding on a value is fixed by writing the source's own number and unit, never by emptying the \
 cell."""
+FINDINGS_RULE = """
+- Findings sheet, for every written deliverable (a memo, letter or report) (it is read like a reviewer's checklist): \
+in {findings}, the bottom line first, then one line per finding:
+  DETERMINATION | <the answer to the question asked, in one sentence: yes, no or not yet, on what condition, and the \
+controlling reason> | in: <delivered file>
+  FINDING | <one self-contained sentence, as it reads in the deliverable> | in: <delivered file>
+Cover every fact the answer rests on (the value with its unit as the source prints it, and the source: document and \
+place); every place where two documents disagree (both values, both sources); anything the record lacks that matters \
+(say plainly that no document provides it); each required action with who does it and by when; the consequence of each \
+finding for the question. Write each sentence into the body text of the named file, explicitly, not only in comments, \
+notes or another file. The harness checks each line's numbers and key words against that file's text at every \
+save_version. With no written deliverable: `FINDING | none | <why>`."""
 V5_CHECK_NOTE = {
     "conventions": "Check the engineer's conventions and conflicts ({file}) against the data and the geometry: a "
                    "convention that disagrees with the data the analysis consumes changes every reported value.",
     "reported": "Reported quantities must be the computed values (not envelopes, not rounded up): compare a few with "
                 "your own computation.",
     "physics": "Check equilibrium in each direction, the direction of each load against its cause, and symmetry.",
+    "findings": "Read the engineer's findings sheet ({file}): the bottom line answers the question asked, each finding "
+                "is stated in the named deliverable and agrees with the source it cites; a finding the deliverable "
+                "states without support in the sources, or a decisive fact of the sources the deliverable leaves out, "
+                "is a problem.",
 }
+CHECK_STEP3 = """3. Governing margins: take the two or three hard constraints closest to their limits (or that the optimisation \
+pushed against) and recompute each by a route of your own, different from the engineer's: a closed-form hand \
+calculation, a conservative bound, an independent estimate or a units check, as a short python3 snippet. Do not \
+rerun the engineer's scripts: they would repeat the same mistakes. Check the other hard constraints more briefly, \
+including any the task sets that the register misses."""
+CHECK_STEP3_RETARGET = """3. What you can settle exactly, in this order: (a) register values: for about ten rows, the \
+governing ones first, open the cited document at the cited clause, table or property set and compare the number and \
+its unit with the row (the number as the source prints it, not a result computed from it); (b) conventions against the \
+data: the direction of each load or flow against its physical cause, applied totals against the sum of their parts, \
+symmetric input giving symmetric output; (c) delivered numbers re-derived from the delivered inputs with a short \
+python3 snippet of your own (sums, unit conversions, a closed-form check where one exists). Do not rerun the \
+engineer's scripts. A hand approximation of a numerical model that cannot reach the task's tolerance settles nothing: \
+do not spend turns on it."""
 LINT_SEC = 150
 LINT_PROBLEMS = 30  # lint findings sent back, at most
 FIRST_MAX_PCT, FIRST_MIN_PCT = 97, 103  # as under HARD_GATE: no margin taken from a grader
@@ -1015,6 +1055,42 @@ def own_lines(path, tag):  # e013 V1, V8: the model's own lists, None when the f
     return None
 conventions = own_lines(a.get("conventions"), "CONFLICT")
 asks = own_lines(a.get("asks"), "ASK")
+findings = None  # e015 (v7): each finding's numbers and key words against the text of the file it names
+if a.get("findings"):
+  lines = own_lines(a["findings"], "(?:FINDING|DETERMINATION)")
+  if lines is not None:
+    with open(a["findings"], encoding="utf-8", errors="replace") as f:
+      tags = [m.group(1).upper() for m in re.finditer(r"^\s*(FINDING|DETERMINATION)\s*\|", f.read(), re.I | re.M)]
+    STOP = set("that this with from have been were which their there these those into than then they will would "
+               "shall should could does under over each only also when where what about after before because".split())
+    findings = {"lines": len(lines), "determination": "DETERMINATION" in tags, "problems": []}
+    for tag, parts in zip(tags, lines):
+      text = parts[0] if parts else ""
+      where = next((x.split(":", 1)[1].strip() for x in parts[1:] if x.lower().startswith("in:")), "")
+      if tag == "FINDING" and text.lower() == "none":
+        continue
+      if not where:
+        findings["problems"].append(f"{tag} '{text[:80]}': no `in: <delivered file>`")
+        continue
+      path = where if os.path.isabs(where) else os.path.join(ROOT, where)
+      body = file_text(path) if os.path.isfile(path) else None
+      if body is None:
+        findings["problems"].append(f"{tag} '{text[:80]}': {where} is not a readable delivered file")
+        continue
+      have = {numkey(x) for x in numbers(body)}
+      lost = [x for x in numbers(text) if not any(numkey(y) in have for y in (x, x * 100, x / 100))]
+      key = {w for w in re.findall(r"[a-z]{4,}", text.lower()) if w not in STOP}
+      words_in = {w for w in key if w in body.lower()}
+      share = len(words_in) / len(key) if key else 1.0
+      if lost or share < a.get("findings_share", 0.6):
+        why = []
+        if lost:
+          why.append("numbers not in it: " + ", ".join(f"{x:g}" for x in lost[:6]))
+        if share < a.get("findings_share", 0.6):
+          why.append(f"only {len(words_in)} of {len(key)} key words in it")
+        findings["problems"].append(f"{tag} '{text[:100]}' not stated in {where} ({'; '.join(why)})")
+      if len(findings["problems"]) >= 40:
+        break
 uncited = []
 if V5.get("uncited") and rows:
   DOCS = (".pdf", ".docx", ".xlsx", ".xlsm", ".pptx", ".md", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml",
@@ -1069,7 +1145,7 @@ if a.get("templates") and os.path.isdir(a["templates"]):
     gone = [w for w in want if w not in sheets]
     if gone:
       deliverable_problems.append(f"{low}: sheets of the task's template missing: {', '.join(gone[:8])}")
-print(json.dumps({"conventions": conventions, "asks": asks, "uncited": uncited[:200], "uncited_n": len(uncited),
+print(json.dumps({"conventions": conventions, "asks": asks, "findings": findings, "uncited": uncited[:200], "uncited_n": len(uncited),
                   "deliverables": deliverable_problems[:30],
                   "ok_target": ok_target, "tables": len({r["where"].rsplit(" row ", 1)[0] for r in rows}), "rows": len(rows),
                   "wrong": wrong, "wrong_core": wrong_core, "problems": [p[:300] for p in problems[:60]], "accepted": accepted[:40],
@@ -3393,7 +3469,7 @@ class Agent:
     checker.messages = [
         {
             "role": "system",
-            "content": (SECURE_CHECKER if self.secure else CHECKER).format(
+            "content": self.checker_brief().format(
                 workdir=self.session.workdir, steps=CHECK_STEPS
             )
             + (G_FIRST_CHECK_NOTE if self.g_first else "")
@@ -3852,8 +3928,18 @@ class Agent:
         + (PHYSICS_RULE if PHYSICS_CHECKS else "")
         + (DELIVERABLE_LINT_RULE if DELIVERABLE_LINT else "")
         + (EXPLICIT_ASKS_RULE.format(asks=ASKS_FILE) if EXPLICIT_ASKS else "")
+        + (FINDINGS_RULE.format(findings=FINDINGS_FILE) if FINDINGS_SHEET else "")
         + (OBJECTIVE_RULE.format(script=script, pct=OBJECTIVE_PCT) if OBJECTIVE_FROM_FILES else "")
     )
+
+  def checker_brief(self) -> str:
+    """The checker's system text; e016 (v7) swaps its third step for the
+    checks it can settle exactly."""
+    if not self.secure:
+      return CHECKER
+    if CHECKER_RETARGET:
+      return SECURE_CHECKER.replace(CHECK_STEP3, CHECK_STEP3_RETARGET)
+    return SECURE_CHECKER
 
   def v5_check_note(self) -> str:
     """e013 (v5): what the checker also looks at, for the rules that are on."""
@@ -3863,6 +3949,7 @@ class Agent:
         ([V5_CHECK_NOTE["conventions"].format(file=CONVENTIONS_FILE)] if CONVENTIONS else [])
         + ([V5_CHECK_NOTE["reported"]] if REPORT_COMPUTED else [])
         + ([V5_CHECK_NOTE["physics"]] if PHYSICS_CHECKS else [])
+        + ([V5_CHECK_NOTE["findings"].format(file=FINDINGS_FILE)] if FINDINGS_SHEET else [])
     )
     return "\n\n" + "\n".join(f"- {x}" for x in points) if points else ""
 
@@ -3891,6 +3978,8 @@ class Agent:
                "uncited": GENEROUS_REGISTER, "values": REGISTER_VALUES},
         "conventions": CONVENTIONS_FILE if CONVENTIONS else "",
         "asks": ASKS_FILE if EXPLICIT_ASKS else "",
+        "findings": FINDINGS_FILE if FINDINGS_SHEET else "",
+        "findings_share": FINDING_WORDS_SHARE,
         "templates": f"{GATE_DIR}/templates" if DELIVERABLE_LINT else "",
     }
     cap = min(
@@ -4034,6 +4123,21 @@ class Agent:
           problems.append(
               f"- asks: not done: {' | '.join(parts)[:200]}"
           )
+    if FINDINGS_SHEET:
+      fnd = found.get("findings")
+      if not fnd or not fnd.get("lines"):
+        problems.append(
+            f"- findings: {FINDINGS_FILE} has no DETERMINATION or FINDING line"
+            " yet: the bottom line first, then one line per finding, each"
+            " `| in: <delivered file>` (or `FINDING | none | <why>`)."
+        )
+      else:
+        if not fnd.get("determination"):
+          problems.append(
+              f"- findings: {FINDINGS_FILE} has no DETERMINATION line: the"
+              " answer to the question asked, in one sentence."
+          )
+        problems += [f"- findings: {x}" for x in fnd.get("problems") or []]
     problems += [f"- deliverable: {x}" for x in found.get("deliverables") or []]
     if GENEROUS_REGISTER and found.get("uncited"):
       shown = found["uncited"][:UNCITED_SHOWN]
