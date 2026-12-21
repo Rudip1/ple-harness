@@ -80,3 +80,17 @@ env:
   # v7 (e016): the checker settles what it can exactly (register values against their sources, conventions against
   # the data, delivered numbers re-derived) instead of hand approximations of a numerical model.
   CHECKER_RETARGET: "1"
+  # v8 rule 1: one register: the recorded list and the delivered register file are the same rows, built document by
+  # document; the harness compares the recorded entries with the delivered rows.
+  ONE_REGISTER: "1"
+  # v8 rule 2: reported values by the method each clause prescribes, re-derived from the deliverables alone.
+  REPORT_BY_METHOD: "1"
+  # v8 rule 3: a member and count inventory (source, definition test, the governing record), read by the harness.
+  MEMBER_INVENTORY: "1"
+  # v8 rule 4: where the documents require the optimum, no voluntary margin; the gate's margin does not apply to the
+  # constraints that bind it.
+  OPTIMUM_REQUIRED: "1"
+  # v8 rule 5: one review pass when the first summary comes with much of the time left.
+  ANSWER_REVIEW: "1"
+  # v8 rule 6: a complete first package early; the early reminder comes within the first hour.
+  EARLY_PACKAGE: "1"

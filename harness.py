@@ -234,6 +234,36 @@ FINDINGS_SHEET = os.environ.get("FINDINGS_SHEET", "") == "1"
 # deliverables, the delivered numbers re-derived), not hand approximations of
 # a numerical model
 CHECKER_RETARGET = os.environ.get("CHECKER_RETARGET", "") == "1"
+# v8 (design-v8.md): six general rules, each its own flag, inside HARD_FIRST
+# like v5-v7, so that each can be measured apart.
+# Rule 1: one register: the recorded register and the delivered register file
+# are one list, built document by document before the design; the harness
+# compares the recorded entries with the delivered register's rows
+ONE_REGISTER = os.environ.get("ONE_REGISTER", "") == "1"
+REGISTER_COVER_SHARE = 0.8  # recorded entries, at least this share of the delivered rows
+REGISTER_COVER_MIN_ROWS = 10  # below it the comparison says nothing
+# Rule 2: reported values by the documents' prescribed method, re-derived from
+# the deliverables alone, the governing case included
+REPORT_BY_METHOD = os.environ.get("REPORT_BY_METHOD", "") == "1"
+# Rule 3: a member and input inventory: each member with its source and the
+# documents' definition test, each count reconciled across its sources
+MEMBER_INVENTORY = os.environ.get("MEMBER_INVENTORY", "") == "1"
+INVENTORY_FILE = GATE_DIR + "/inventory.txt"
+# Rule 4: where the documents require the optimum, optimality is a hard
+# requirement: no voluntary margin; the gate's margin does not apply to the
+# constraints that bind it (their lines say `optimum`), the documents'
+# tolerance does (Pravin, 2026-12-21: option A)
+OPTIMUM_REQUIRED = os.environ.get("OPTIMUM_REQUIRED", "") == "1"
+OPTIMUM_RE = re.compile(r"\boptimum\b", re.I)
+# Rule 5: one review round when the first summary comes with much of the time
+# left: each ask answered explicitly, values quoted, absences and every
+# allowed route stated, the register and the reported values reread
+ANSWER_REVIEW = os.environ.get("ANSWER_REVIEW", "") == "1"
+REVIEW_SHARE = 0.4  # the round is due while more than this share of the time is left
+# Rule 6: a complete deliverable set early: the early reminder comes after
+# EARLY_PACKAGE_SEC of the task's time at the latest
+EARLY_PACKAGE = os.environ.get("EARLY_PACKAGE", "") == "1"
+EARLY_PACKAGE_SEC = 3600
 FINDINGS_FILE = GATE_DIR + "/findings.txt"
 FINDING_WORDS_SHARE = 0.6  # a finding's key words found in its file, at least
 CONVENTIONS_FILE = GATE_DIR + "/conventions.txt"
@@ -326,12 +356,63 @@ place); every place where two documents disagree (both values, both sources); an
 finding for the question. Write each sentence into the body text of the named file, explicitly, not only in comments, \
 notes or another file. The harness checks each line's numbers and key words against that file's text at every \
 save_version. With no written deliverable: `FINDING | none | <why>`."""
+ONE_REGISTER_RULE = """
+- One register: the list you record with record_constraints and the delivered register file are the same rows. Build \
+it before the design, document by document: open each governing document in turn and register every clause, table, \
+limit and note that binds the work (whether your design meets it easily or not: a requirement met but not \
+registered counts as not engineered), then the source of every input. Before you finish, go through the documents \
+once more for requirements no row holds. The harness compares your recorded entries with the delivered register's \
+rows."""
+REPORT_BY_METHOD_RULE = """
+- Reported values by the prescribed method: for each reported quantity, find the clause that prescribes how it is \
+computed and follow it step by step; a reviewer recomputes it that way from your delivered inputs and compares. No \
+envelope of cases, no rounding up, no added margin in a reported value, and no simplification the clause does not \
+allow. The governing case you name is the one that governs by that method. Your agreement lines compare the \
+delivered value with a re-derivation that reads only the deliverables and follows the clause, not with your design \
+model's own output."""
+MEMBER_INVENTORY_RULE = """
+- Members and counted inputs, before the analysis: in {inventory}, one line per element your analysis counts:
+  MEMBER | <id> | in | source: <document and revision> | test: <the definition it meets, document and clause>
+with `out` instead of `in` for an element that fails the documents' definition, or a later record removes, or that \
+contributes nothing to the analysis, and the reason. Then one line per count:
+  COUNT | <what> | <source>: <n>; <source>: <n> | used: <n> | choice: <which source governs, and why>
+The latest revision and as-built or field records govern over earlier design documents unless a document says \
+otherwise. The harness reads the list at every save_version."""
+OPTIMUM_RULE = """
+- Required optimum: if a governing document requires the best design (it minimises or maximises an objective, or \
+says the design shall be optimised), optimality is a hard requirement checked against the best \
+design a reviewer can find: take no voluntary margin; move each variable to its allowable limit where the objective \
+improves; search the whole space and report the best found with a bound. On the lines of {script} for the \
+constraints that bind that optimum, write `optimum`: the harness then applies the documents' own tolerance, not its \
+margin. Everywhere else the margin stays."""
+EARLY_PACKAGE_RULE = """
+- A complete first package early: within about the first hour, every deliverable at its exact path in its format \
+(a simple, conservative design is enough), saved with save_version; improve it afterwards. A run cut short is \
+graded on what is saved."""
+ANSWER_REVIEW_REQUEST = """[Before you finish, there are {minutes} minutes left: use them for one review pass, then \
+save and answer with your updated summary.
+1. Reread the instruction: list every question and ask in it, and for each, the one sentence of the deliverable that \
+answers it explicitly. Where the answer is only implied, write it out.
+2. In written deliverables: quote each decisive value with its unit and source; state plainly what no document \
+provides; for each remedy or path, give every route the governing documents allow, who must act, and what must \
+hold first; establish each status from a document or \
+say it is assumed.
+3. Reread the governing documents for requirements your register does not hold; add them, and check the design \
+against each.
+4. Re-derive the reported values by the method each clause prescribes, from the deliverables alone; fix any that \
+differ, and the governing case.]"""
 V5_CHECK_NOTE = {
     "conventions": "Check the engineer's conventions and conflicts ({file}) against the data and the geometry: a "
                    "convention that disagrees with the data the analysis consumes changes every reported value.",
     "reported": "Reported quantities must be the computed values (not envelopes, not rounded up): compare a few with "
                 "your own computation.",
     "physics": "Check equilibrium in each direction, the direction of each load against its cause, and symmetry.",
+    "method": "Pick a few reported values and recompute each from the delivered inputs by the method its clause "
+              "prescribes, step by step: a value that differs (an envelope, a rounding up, a margin, a shortcut), or "
+              "a governing case that does not govern by that method, is a problem.",
+    "inventory": "Check the engineer's member list ({file}) against the latest revision and any as-built or field "
+                 "record: a member listed that the documents' definition excludes, or one a later record adds that "
+                 "is missing, changes every result.",
     "findings": "Read the engineer's findings sheet ({file}): the bottom line answers the question asked, each finding "
                 "is stated in the named deliverable and agrees with the source it cites; a finding the deliverable "
                 "states without support in the sources, or a decisive fact of the sources the deliverable leaves out, "
@@ -1055,6 +1136,10 @@ def own_lines(path, tag):  # e013 V1, V8: the model's own lists, None when the f
     return None
 conventions = own_lines(a.get("conventions"), "CONFLICT")
 asks = own_lines(a.get("asks"), "ASK")
+inventory = None  # v8 rule 3: the member list and the counts
+if a.get("inventory"):
+  members, counts = own_lines(a["inventory"], "MEMBER"), own_lines(a["inventory"], "COUNT")
+  inventory = None if members is None else {"members": members, "counts": counts or []}
 findings = None  # e015 (v7): each finding's numbers and key words against the text of the file it names
 if a.get("findings"):
   lines = own_lines(a["findings"], "(?:FINDING|DETERMINATION)")
@@ -1145,7 +1230,7 @@ if a.get("templates") and os.path.isdir(a["templates"]):
     gone = [w for w in want if w not in sheets]
     if gone:
       deliverable_problems.append(f"{low}: sheets of the task's template missing: {', '.join(gone[:8])}")
-print(json.dumps({"conventions": conventions, "asks": asks, "findings": findings, "uncited": uncited[:200], "uncited_n": len(uncited),
+print(json.dumps({"conventions": conventions, "asks": asks, "findings": findings, "inventory": inventory, "uncited": uncited[:200], "uncited_n": len(uncited),
                   "deliverables": deliverable_problems[:30],
                   "ok_target": ok_target, "tables": len({r["where"].rsplit(" row ", 1)[0] for r in rows}), "rows": len(rows),
                   "wrong": wrong, "wrong_core": wrong_core, "problems": [p[:300] for p in problems[:60]], "accepted": accepted[:40],
@@ -2440,6 +2525,7 @@ class Agent:
     self.total_time: float | None = None  # the task's time at the start
     self.repair_rounds = 0
     self.reminded = False  # the early reminder about deliverables was given
+    self.reviewed = False  # v8 rule 5: the review round was asked for
     # e007: the mid-task check (once) and when the deliverables were last looked at for it
     self.g_first = G_FIRST and CONSTRAINT_REGISTER and DELIVERABLE_CHECK
     self.early_checked = False
@@ -2660,7 +2746,7 @@ class Agent:
           and not self.reminded
           and left is not None
           and self.total_time
-          and left < (1 - EARLY_SHARE) * self.total_time
+          and self.total_time - left > self.early_after()
       ):
         self.reminded = True
         problems = await self.deliverable_problems()
@@ -2711,6 +2797,35 @@ class Agent:
       text = ""
     return text or self.session.final_message
 
+  def early_after(self) -> float:
+    """The task's time after which the early reminder comes: EARLY_SHARE of
+    it, and with v8 rule 6 never later than EARLY_PACKAGE_SEC."""
+    after = EARLY_SHARE * (self.total_time or 0)
+    return min(after, EARLY_PACKAGE_SEC) if EARLY_PACKAGE else after
+
+  async def answer_review(self) -> bool:
+    """v8 rule 5: once, when the summary comes with more than REVIEW_SHARE of
+    the task's time left, asks for one review pass.
+
+    Returns:
+      `True` if the review was asked for.
+    """
+    if not ANSWER_REVIEW or self.reviewed or self.forced:
+      return False
+    left = self.session.time_left()
+    if left is None or not self.total_time:
+      return False
+    if left <= REVIEW_SHARE * self.total_time + self.finish_margin:
+      return False
+    self.reviewed = True
+    self.unsaved_asked = False  # the review's changes are to be saved
+    await self.session.log(f"review: asked for, {int(left // 60)} min left")
+    self.messages.append({
+        "role": "user",
+        "content": ANSWER_REVIEW_REQUEST.format(minutes=int(left // 60)),
+    })
+    return True
+
   async def before_finishing(self) -> bool:
     """Runs the checks due when the model answers with its summary.
 
@@ -2718,6 +2833,8 @@ class Agent:
       `True` if one found problems; they are then in the conversation to fix.
     """
     if DELIVERABLE_CHECK and await self.repair_deliverables():
+      return True
+    if await self.answer_review():
       return True
     if self.gate and await self.gate_before_finishing():
       return True
@@ -3721,7 +3838,11 @@ class Agent:
     extra = 0
     if self.hard_first:
       first = await self.first_problems(names)
-      first += self.enforced_problems(lines, output)
+      first += self.enforced_problems(
+          lines, output,
+          optimum=OPTIMUM_REQUIRED
+          and any(c.get("kind") == "objective" for c in self.register),
+      )
       problems += first
       # e013: v5's findings are sent back but do not rank versions, so that a
       # larger register is never put back to a smaller one for its findings
@@ -3770,7 +3891,9 @@ class Agent:
     )
 
   @staticmethod
-  def enforced_problems(lines: list[Any], output: str) -> list[str]:
+  def enforced_problems(
+      lines: list[Any], output: str, optimum: bool = False
+  ) -> list[str]:
     """e011, read from the script's own lines (no model): at least one
     independent check (a balance or an example line, or a reasoned n/a), and
     PASS lines whose value is within the margin of their limit.
@@ -3778,6 +3901,8 @@ class Agent:
     Args:
       lines: the HARD_LINE_RE matches.
       output: the script's output.
+      optimum: v8 rule 4: lines that say `optimum` keep the documents'
+        tolerance, not the margin (only with an objective recorded).
 
     Returns:
       The problem lines.
@@ -3800,6 +3925,7 @@ class Agent:
       if (
           m.group(2).upper() != "PASS"
           or EXACT_RE.search(m.group(0))
+          or (optimum and OPTIMUM_RE.search(m.group(0)))  # v8 rule 4
           or INDEPENDENT_RE.match(m.group(1).split("|")[0])
           or physics(m)
           or agreement(m)
@@ -3916,7 +4042,8 @@ class Agent:
   def v5_rules(self) -> str:
     """e013 (v5): the rules whose flags are on, in the order of the work."""
     script = self.gate_script()
-    reading = CONVENTIONS or GENEROUS_REGISTER or ROW_HYGIENE or CHECK_ROW_MAP or REGISTER_VALUES
+    reading = (CONVENTIONS or GENEROUS_REGISTER or ROW_HYGIENE or CHECK_ROW_MAP or REGISTER_VALUES
+               or ONE_REGISTER or MEMBER_INVENTORY)
     return (
         (V5_ORDER_RULE if reading else "")
         + (CONVENTIONS_RULE.format(conventions=CONVENTIONS_FILE) if CONVENTIONS else "")
@@ -3930,6 +4057,12 @@ class Agent:
         + (EXPLICIT_ASKS_RULE.format(asks=ASKS_FILE) if EXPLICIT_ASKS else "")
         + (FINDINGS_RULE.format(findings=FINDINGS_FILE) if FINDINGS_SHEET else "")
         + (OBJECTIVE_RULE.format(script=script, pct=OBJECTIVE_PCT) if OBJECTIVE_FROM_FILES else "")
+        # v8
+        + (ONE_REGISTER_RULE if ONE_REGISTER else "")
+        + (REPORT_BY_METHOD_RULE if REPORT_BY_METHOD else "")
+        + (MEMBER_INVENTORY_RULE.format(inventory=INVENTORY_FILE) if MEMBER_INVENTORY else "")
+        + (OPTIMUM_RULE.format(script=script) if OPTIMUM_REQUIRED else "")
+        + (EARLY_PACKAGE_RULE if EARLY_PACKAGE else "")
     )
 
   def checker_brief(self) -> str:
@@ -3950,6 +4083,8 @@ class Agent:
         + ([V5_CHECK_NOTE["reported"]] if REPORT_COMPUTED else [])
         + ([V5_CHECK_NOTE["physics"]] if PHYSICS_CHECKS else [])
         + ([V5_CHECK_NOTE["findings"].format(file=FINDINGS_FILE)] if FINDINGS_SHEET else [])
+        + ([V5_CHECK_NOTE["method"]] if REPORT_BY_METHOD else [])
+        + ([V5_CHECK_NOTE["inventory"].format(file=INVENTORY_FILE)] if MEMBER_INVENTORY else [])
     )
     return "\n\n" + "\n".join(f"- {x}" for x in points) if points else ""
 
@@ -3978,6 +4113,7 @@ class Agent:
                "uncited": GENEROUS_REGISTER, "values": REGISTER_VALUES},
         "conventions": CONVENTIONS_FILE if CONVENTIONS else "",
         "asks": ASKS_FILE if EXPLICIT_ASKS else "",
+        "inventory": INVENTORY_FILE if MEMBER_INVENTORY else "",
         "findings": FINDINGS_FILE if FINDINGS_SHEET else "",
         "findings_share": FINDING_WORDS_SHARE,
         "templates": f"{GATE_DIR}/templates" if DELIVERABLE_LINT else "",
@@ -4066,12 +4202,85 @@ class Agent:
     v5 = self.v5_problems(found, notes)
     problems += v5
     advisory += len(v5)
+    v8 = self.v8_problems(found)
+    problems += v8
+    advisory += len(v8)
     self.first_found = {
         "families": len(families), "target": target,
         "lint_rows": found.get("rows", 0), "lint_wrong": found.get("wrong", 0),
         "notes": notes, "advisory": advisory,
     }
     return problems
+
+  def v8_problems(self, found: dict[str, Any]) -> list[str]:
+    """v8, from the lint's answer and the recorded register (no model call):
+    rule 1, the recorded entries against the delivered register's rows; rule
+    3, the member list and the counts.
+
+    Args:
+      found: the lint's answer.
+
+    Returns:
+      The problem lines.
+    """
+    problems = []
+    rows = int(found.get("rows") or 0)
+    entries = sum(
+        1 for c in self.register if c.get("kind") not in ("deliverable", "baseline")
+    )
+    if (
+        ONE_REGISTER
+        and rows >= REGISTER_COVER_MIN_ROWS
+        and entries < REGISTER_COVER_SHARE * rows
+    ):
+      problems.append(
+          f"- register: you have recorded {entries} entries, the delivered"
+          f" register has {rows} rows: they are one list. Record every"
+          " delivered row with record_constraints (and deliver every recorded"
+          " one), so that the check script and the checker see all of them."
+      )
+    if MEMBER_INVENTORY:
+      inv = found.get("inventory")
+      if not inv or not inv.get("members"):
+        problems.append(
+            f"- inventory: {INVENTORY_FILE} has no MEMBER line yet: list every"
+            " member your analysis counts, `MEMBER | <id> | in | source: ... |"
+            " test: ...` (`out` with the reason for one the documents'"
+            " definition excludes), and each count, `COUNT | <what> |"
+            " <source>: <n>; ... | used: <n> | choice: ...`."
+        )
+      else:
+        for parts in inv["members"][:200]:
+          state = parts[1].strip().lower() if len(parts) > 1 else ""
+          has = lambda key: any(  # pylint: disable=cell-var-from-loop
+              x.lower().startswith(key) and x.split(":", 1)[-1].strip()
+              for x in parts[2:]
+          )
+          if state not in ("in", "out"):
+            problems.append(
+                f"- inventory: '{' | '.join(parts)[:120]}': say `in` or `out`."
+            )
+          elif state == "in" and not (has("source") and has("test")):
+            problems.append(
+                f"- inventory: '{parts[0][:80]}' needs `source:` and `test:`."
+            )
+          elif state == "out" and len(parts) < 3:
+            problems.append(
+                f"- inventory: '{parts[0][:80]}' is out: give the reason."
+            )
+        for parts in inv.get("counts") or []:
+          what = parts[0] if parts else ""
+          numbers = set(re.findall(r":\s*(\d+(?:\.\d+)?)", parts[1])) if len(parts) > 1 else set()
+          used = [x for x in parts[2:] if x.lower().startswith("used")]
+          choice = [x for x in parts[2:] if x.lower().startswith("choice") and x.split(":", 1)[-1].strip()]
+          if not used:
+            problems.append(f"- inventory: count '{what[:80]}' has no `used: <n>`.")
+          elif len(numbers) > 1 and not choice:
+            problems.append(
+                f"- inventory: the sources disagree on '{what[:80]}': add"
+                " `choice: <which source governs, and why>`."
+            )
+    return problems[:GATE_PROBLEMS]
 
   @staticmethod
   def v5_problems(found: dict[str, Any], notes: list[str]) -> list[str]:
