@@ -9,7 +9,7 @@ Author: Pravin Oli (pravin.oli.08@gmail.com), independent entry.
 - `harness.py`: the agent: model loop, task-container tools, MCP, context compaction, deadline handling
 - `taskbridge.py`: the PLE serve protocol (from the PLE kit)
 - `submission.yaml`: model, build and start command
-- `artifacts/`: dev-set outputs exported by `eval/run.py` (added before submission)
+- `artifacts/`: outputs of all 29 dev tasks, exported by `eval/run.py`
 
 Starts from the `custom-openai` sample of [google-research/ple](https://github.com/google-research/ple)
 (Apache-2.0, see `docs/BASE_custom-openai.md`). Licence: Apache-2.0 (`LICENSE`); copyright and credits in `NOTICE`.
@@ -113,3 +113,8 @@ for Claude Opus 5.5 on a design task). The starter's 15-minute client timeout re
 reasoning away; model calls now wait up to 29 minutes, just under the egress proxy's 30-minute cut of silent
 connections.
 
+**Later rules (v4 to v8).** Each has its own flag in `submission.yaml`, with a comment that says what it does. In short:
+a hard gate runs the agent's own check script at every saved version (`HARD_GATE`); the register lists every requirement
+with its source document and is compared with the delivered files (`HARD_FIRST`, `REGISTER_SOURCES`, `ONE_REGISTER`);
+reported values follow the method the documents prescribe (`REPORT_BY_METHOD`); a findings sheet is checked against the
+delivered text (`FINDINGS_SHEET`); and a complete first package is due early (`EARLY_PACKAGE`).
